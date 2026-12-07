@@ -52,6 +52,26 @@ Flags: `time_delay`, `union_select`, `catalog_access`, `file_or_program_access`,
 | `host_list_suspicious_processes` (`limit`) | read-only | Deleted binaries, execution from temp dirs, reverse-shell command lines. |
 | `container_quarantine_workload` (`runtime`, `name`, `namespace`, `approval_token`) | **high** | Cuts the network, never kills. Reversal command is in the result. |
 
+## Memory and audit
+
+| Tool | Who | Notes |
+|---|---|---|
+| `intel_lookup` (`kind`, `value`) | agent, read-only | History, `requires_human`, `suggested_ttl_secs` (base x 2^confirmed, capped). |
+| `intel_recent_lessons` (`limit`) | agent, read-only | Read at session start. |
+| `incident_open` (`title`, `severity`, `indicators`) | agent | Returns `incident_id`. |
+| `incident_add_evidence` (`incident_id`, `source_tool`, `summary`) | agent | Factual summary of a tool result. |
+| `incident_close` (`incident_id`, `outcome`, `lessons`) | agent | `confirmed` needs 2+ evidence; `false_positive` is refused. |
+| `incident_list` (`only_open`, `limit`) | agent, read-only | |
+| `intel_record_false_positive` (`kind`, `value`, `note`, `approval_token`) | **human only** | Token target is the normalised key, e.g. `ip:203.0.113.5`. |
+| `audit_verify_chain` | agent, read-only | Verifies the hash chain of the journal file. |
+
+Indicator kinds: `ip`, `cidr`, `identity`, `jti`, `workload` (`docker:<name>` or
+`k8s:<namespace>/<pod>`), `hash` (SHA-256 hex). Values are normalised, so `::ffff:1.2.3.4`
+and `1.2.3.4` are the same indicator.
+
+Blocks on an IP and quarantines of a workload that a human marked as false positive are refused
+by the server.
+
 ## Escalation ladder
 
 ```

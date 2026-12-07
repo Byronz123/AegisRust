@@ -18,6 +18,10 @@ pub struct AppConfig {
     /// Roots FIM may hash. Empty disables FIM.
     #[serde(default)]
     pub fim_allowed_roots: Vec<PathBuf>,
+    /// Hash-chained audit and memory journal. Unset = memory only (nothing
+    /// is learned across restarts, consumed tokens are forgotten).
+    #[serde(default)]
+    pub journal_path: Option<PathBuf>,
 }
 
 impl AppConfig {

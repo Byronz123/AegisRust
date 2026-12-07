@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use clap::{Parser, ValueEnum};
-use core_guardrails::{PolicyEngine, Secret};
+use core_guardrails::{Journal, PolicyEngine, Secret, SystemClock, intel::Intel};
 use rmcp::{
     ServiceExt,
     transport::{
@@ -125,6 +125,22 @@ async fn main() -> Result<()> {
         None => AppConfig::default(),
     };
     let policy = build_policy(&cli, &mut cfg)?;
+    let clock: Arc<dyn core_guardrails::Clock> = Arc::new(SystemClock);
+    let (journal, past) = if let Some(p) = &cfg.journal_path {
+        Journal::open(p, clock.clone()).with_context(|| format!("journal {}", p.display()))?
+    } else {
+        tracing::warn!("no journal_path: memory and audit trail are lost on restart");
+        (Journal::in_memory(clock.clone()), Vec::new())
+    };
+    let journal = Arc::new(journal);
+    let policy = policy.with_journal(journal.clone(), &past);
+    let intel = Intel::new(
+        journal,
+        &past,
+        cfg.policy.min_ttl_secs.max(300),
+        cfg.policy.max_ttl_secs,
+    );
+    tracing::info!(journal_entries = past.len(), "aegis_memory_loaded");
     let pg = match &cli.database_url {
         Some(url) => Some(PgExecutor::new(
             sqlx::PgPool::connect(url)
@@ -134,7 +150,7 @@ async fn main() -> Result<()> {
         None => None,
     };
     tracing::info!(dry_run = policy.is_dry_run(), "aegis_start");
-    let server = AegisServer::new(policy, &cfg, pg);
+    let server = AegisServer::new(policy, intel, &cfg, pg);
 
     match cli.transport {
         Transport::Stdio => {

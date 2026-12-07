@@ -517,3 +517,253 @@ fn handles_empty_and_zero_limit() {
     let out = sanitize_untrusted_telemetry("abc", "t", 0);
     assert!(out.truncated);
 }
+
+// ---------- journal ----------
+
+mod journal_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::intel::{AgentOutcome, IncidentSeverity, Intel, indicator_key};
+    use crate::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("aegis-journal-{tag}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn live() -> PolicyConfig {
+        PolicyConfig {
+            dry_run: false,
+            hitl_secret: Some(Secret::new(super::SECRET)),
+            ..PolicyConfig::default()
+        }
+    }
+
+    #[test]
+    fn decisions_are_chained_and_verified() {
+        let p = tmp("chain");
+        let clock = Arc::new(ManualClock::new(100));
+        let (j, past) = Journal::open(&p, clock.clone()).unwrap();
+        assert_eq!(past.len(), 0);
+        let e = PolicyEngine::with_clock(PolicyConfig::default(), clock)
+            .unwrap()
+            .with_journal(Arc::new(j), &past);
+        e.evaluate(&super::req("a", "t1", RiskTier::Low, None))
+            .unwrap();
+        e.evaluate(&super::req("a", "", RiskTier::Low, None))
+            .unwrap_err(); // denied is journaled too
+        e.evaluate(&super::req("inspect", "t", RiskTier::ReadOnly, None))
+            .unwrap(); // reads are not
+        let entries = read_journal(&p).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].data["result"], "dry_run");
+        assert_eq!(entries[1].data["result"], "denied");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn tampering_is_detected_and_blocks_startup() {
+        let p = tmp("tamper");
+        let clock = Arc::new(ManualClock::new(100));
+        let (j, _) = Journal::open(&p, clock.clone()).unwrap();
+        j.append("decision", serde_json::json!({"target": "203.0.113.5"}))
+            .unwrap();
+        j.append("decision", serde_json::json!({"target": "203.0.113.6"}))
+            .unwrap();
+        drop(j);
+        let text = std::fs::read_to_string(&p)
+            .unwrap()
+            .replace("203.0.113.5", "203.0.113.9");
+        std::fs::write(&p, text).unwrap();
+        assert!(matches!(read_journal(&p), Err(GuardrailError::Journal(_))));
+        assert!(Journal::open(&p, clock).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn deleted_line_is_detected() {
+        let p = tmp("delete");
+        let (j, _) = Journal::open(&p, Arc::new(ManualClock::new(1))).unwrap();
+        for i in 0..3 {
+            j.append("x", serde_json::json!({"i": i})).unwrap();
+        }
+        drop(j);
+        let lines: Vec<String> = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        std::fs::write(&p, format!("{}\n{}\n", lines[0], lines[2])).unwrap();
+        assert!(read_journal(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn token_replay_is_refused_after_restart() {
+        let p = tmp("replay");
+        let clock = Arc::new(ManualClock::new(1_000));
+        let token;
+        {
+            let (j, past) = Journal::open(&p, clock.clone()).unwrap();
+            let e = PolicyEngine::with_clock(live(), clock.clone())
+                .unwrap()
+                .with_journal(Arc::new(j), &past);
+            token = e
+                .issue_approval_token("db_terminate", "pid:1", 300)
+                .unwrap();
+            e.evaluate(&super::req(
+                "db_terminate",
+                "pid:1",
+                RiskTier::High,
+                Some(&token),
+            ))
+            .unwrap();
+        }
+        // "restart": a brand-new engine with an empty in-memory ledger
+        let (j, past) = Journal::open(&p, clock.clone()).unwrap();
+        let e = PolicyEngine::with_clock(live(), clock)
+            .unwrap()
+            .with_journal(Arc::new(j), &past);
+        assert_eq!(
+            e.evaluate(&super::req(
+                "db_terminate",
+                "pid:1",
+                RiskTier::High,
+                Some(&token)
+            ))
+            .unwrap_err(),
+            GuardrailError::HitlTokenReplayed
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn indicator_keys_are_canonical() {
+        assert_eq!(
+            indicator_key("ip", "::ffff:203.0.113.5").unwrap(),
+            "ip:203.0.113.5"
+        );
+        assert_eq!(
+            indicator_key("identity", " ＡＰＰ_User ").unwrap(),
+            "identity:app_user"
+        );
+        assert_eq!(
+            indicator_key("cidr", "198.51.100.77/24").unwrap(),
+            "cidr:198.51.100.0/24"
+        );
+        for (k, v) in [
+            ("ip", "x"),
+            ("identity", "a b"),
+            ("jti", "a;b"),
+            ("hash", "zz"),
+            ("url", "x"),
+        ] {
+            assert!(indicator_key(k, v).is_err(), "{k} {v}");
+        }
+    }
+
+    #[test]
+    fn memory_survives_restart_and_escalates_repeat_offenders() {
+        let p = tmp("intel");
+        let clock = Arc::new(ManualClock::new(10));
+        {
+            let (j, past) = Journal::open(&p, clock.clone()).unwrap();
+            let intel = Intel::new(Arc::new(j), &past, 300, 3600);
+            let id = intel
+                .open_incident(
+                    "sqli",
+                    IncidentSeverity::High,
+                    &[("ip".into(), "203.0.113.5".into())],
+                )
+                .unwrap();
+            assert!(
+                intel
+                    .close_incident(&id, AgentOutcome::Confirmed, "x")
+                    .is_err(),
+                "needs 2 evidence"
+            );
+            intel
+                .add_evidence(&id, "app_scan_logs", "union select from 203.0.113.5")
+                .unwrap();
+            intel
+                .add_evidence(&id, "db_inspect_active_queries", "pg_sleep from app_user")
+                .unwrap();
+            intel
+                .close_incident(&id, AgentOutcome::Confirmed, "block earlier next time")
+                .unwrap();
+            assert!(intel.add_evidence(&id, "x", "y").is_err(), "closed");
+        }
+        let (j, past) = Journal::open(&p, clock).unwrap();
+        let intel = Intel::new(Arc::new(j), &past, 300, 3600);
+        let v = intel.lookup("ip", "::ffff:203.0.113.5").unwrap();
+        assert_eq!(v.history.as_ref().unwrap().confirmed, 1);
+        assert_eq!(v.suggested_ttl_secs, 600);
+        assert!(!v.requires_human);
+        assert_eq!(intel.lessons(10).len(), 1);
+        assert!(
+            intel
+                .lookup("ip", "198.51.100.1")
+                .unwrap()
+                .history
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn false_positive_needs_human_token_and_is_remembered() {
+        let clock = Arc::new(ManualClock::new(10));
+        let e = PolicyEngine::with_clock(live(), clock.clone()).unwrap();
+        let intel = Intel::new(e.journal().clone(), &[], 300, 3600);
+        let key = indicator_key("ip", "203.0.113.7").unwrap();
+        assert!(
+            e.verify_human_approval("intel_record_false_positive", &key, "forged")
+                .is_err()
+        );
+        let tok = e
+            .issue_approval_token("intel_record_false_positive", &key, 300)
+            .unwrap();
+        e.verify_human_approval("intel_record_false_positive", &key, &tok)
+            .unwrap();
+        intel
+            .record_human_false_positive(&key, "office NAT")
+            .unwrap();
+        assert!(
+            e.verify_human_approval("intel_record_false_positive", &key, &tok)
+                .is_err(),
+            "single use"
+        );
+        assert!(intel.lookup("ip", "203.0.113.7").unwrap().requires_human);
+    }
+
+    #[test]
+    fn ttl_suggestion_is_capped() {
+        let clock = Arc::new(ManualClock::new(10));
+        let intel = Intel::new(Arc::new(Journal::in_memory(clock)), &[], 300, 3600);
+        for _ in 0..20 {
+            let id = intel
+                .open_incident(
+                    "x",
+                    IncidentSeverity::Low,
+                    &[("ip".into(), "203.0.113.8".into())],
+                )
+                .unwrap();
+            intel.add_evidence(&id, "a", "b").unwrap();
+            intel.add_evidence(&id, "c", "d").unwrap();
+            intel
+                .close_incident(&id, AgentOutcome::Confirmed, "")
+                .unwrap();
+        }
+        assert_eq!(
+            intel
+                .lookup("ip", "203.0.113.8")
+                .unwrap()
+                .suggested_ttl_secs,
+            3600
+        );
+    }
+}

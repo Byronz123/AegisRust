@@ -40,6 +40,10 @@ pub enum GuardrailError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// The audit journal is unreadable, tampered with, or cannot be written.
+    #[error("journal error: {0}")]
+    Journal(String),
+
     /// Configuration is unusable. The server must refuse to start.
     #[error("invalid configuration: {0}")]
     Config(String),

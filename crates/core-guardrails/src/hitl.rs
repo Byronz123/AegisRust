@@ -69,7 +69,7 @@ impl TokenLedger {
         token: &str,
         now: u64,
         max_age: u64,
-    ) -> Result<(), GuardrailError> {
+    ) -> Result<(String, u64), GuardrailError> {
         let parts: Vec<&str> = token.trim().split('.').collect();
         let [version, expiry_s, nonce, tag_hex] = parts.as_slice() else {
             return Err(GuardrailError::InvalidHitlToken("malformed"));
@@ -104,6 +104,11 @@ impl TokenLedger {
             return Err(GuardrailError::HitlTokenReplayed);
         }
         self.used.insert((*nonce).to_owned(), expiry);
-        Ok(())
+        Ok(((*nonce).to_owned(), expiry))
+    }
+
+    /// Re-load a nonce consumed before a restart, so it cannot be replayed.
+    pub(crate) fn remember(&mut self, nonce: String, expiry: u64) {
+        self.used.insert(nonce, expiry);
     }
 }

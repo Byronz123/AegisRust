@@ -25,12 +25,19 @@ rejected and may be reported.
 | No shell, no string-built SQL | argv vectors / JSON stdin / bound parameters; identifiers validated |
 | Log and FIM reads are path-confined, symlinks are not followed | skill tests |
 | HTTP transport: bearer token, loopback bind only, Host validation | manual curl checks (see `docs/ARCHITECTURE.md`) |
+| Tamper-evident audit journal; refuses to start on a broken chain | journal tests: edited line, deleted line |
+| Approval tokens cannot be replayed after a restart | `token_replay_is_refused_after_restart` |
+| Memory cannot be poisoned into trusting an attacker | agent cannot record false positives; human token required; server refuses to act on human-cleared indicators |
 
 ## Known limits (read these)
 
 * Prompt-injection filtering is **defence in depth, not a guarantee**. The real boundary is that
   the engine, not the model, decides what is allowed.
-* The approval ledger and the JWT deny list are in memory: restarting the server forgets them.
+* Without `journal_path` the approval ledger, incident memory and audit trail are in memory and lost on
+  restart. With it, consumed tokens and memory survive restarts and tampering is detected. The JWT deny
+  list is still in memory only.
+* A hash chain cannot detect truncation of the newest entries on its own: anchor the `head` hash
+  from `audit_verify_chain` in an external system.
   The database read-only auto-revert is a task in the process; if the server dies before it
   fires, run `db_restore_role_writable` or `ALTER ROLE ... RESET default_transaction_read_only`.
 * Not implemented yet: dynamic rate limiting, honeypot redirection, MySQL/Redis control,

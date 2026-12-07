@@ -16,6 +16,8 @@ EXPECTED_TOOLS = {
     "app_check_jwt_revoked", "db_inspect_active_queries", "db_stop_session",
     "db_set_role_readonly_temp", "db_restore_role_writable", "host_fim_create_baseline",
     "host_verify_fim_baseline", "host_list_suspicious_processes", "container_quarantine_workload",
+    "intel_lookup", "intel_recent_lessons", "incident_open", "incident_add_evidence",
+    "incident_close", "incident_list", "intel_record_false_positive", "audit_verify_chain",
 }
 
 proc = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -97,6 +99,28 @@ check(err and "REFUSED" in txt, "database tools fail closed without DATABASE_URL
 for i in range(7):
     err, txt = call("edge_block_ip_temporary", {"ip": f"203.0.113.{10 + i}", "ttl_secs": 300, "reason": "burst"})
 check(err and "circuit breaker" in txt, "circuit breaker trips after the blast-radius cap")
+
+# ---- memory / learning loop ----
+err, txt = call("incident_open", {"title": "SQLi from 203.0.113.5", "severity": "high",
+                                  "indicators": [{"kind": "ip", "value": "203.0.113.5"}]})
+check(not err and "incident_id" in txt, "incident_open records an incident")
+iid = json.loads(txt)["incident_id"]
+err, txt = call("incident_close", {"incident_id": iid, "outcome": "confirmed", "lessons": "x"})
+check(err and "two pieces of evidence" in txt, "confirming needs two pieces of evidence")
+call("incident_add_evidence", {"incident_id": iid, "source_tool": "app_scan_logs", "summary": "union select, status 500"})
+call("incident_add_evidence", {"incident_id": iid, "source_tool": "db_inspect_active_queries", "summary": "pg_sleep(30)"})
+err, txt = call("incident_close", {"incident_id": iid, "outcome": "false_positive", "lessons": "x"})
+check(err and "only a human" in txt, "agent cannot declare a false positive")
+err, txt = call("incident_close", {"incident_id": iid, "outcome": "confirmed", "lessons": "block on first union select"})
+check(not err, "incident closed as confirmed with lessons")
+err, txt = call("intel_lookup", {"kind": "ip", "value": "::ffff:203.0.113.5"})
+check('"confirmed": 1' in txt and '"suggested_ttl_secs": 600' in txt, "repeat offender gets longer suggested TTL")
+err, txt = call("intel_recent_lessons", {})
+check("block on first union select" in txt, "lessons are retrievable")
+err, txt = call("intel_record_false_positive", {"kind": "ip", "value": "203.0.113.5", "note": "trust me", "approval_token": "v1.1.2.3"})
+check(err and "REFUSED" in txt, "false-positive without a real human token is refused")
+err, txt = call("audit_verify_chain")
+check(not err and '"entries"' in txt, "audit chain reports its state")
 
 proc.stdin.close()
 proc.wait(timeout=5)

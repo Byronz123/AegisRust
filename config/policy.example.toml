@@ -5,6 +5,10 @@
 # Directory the log scanner may read. Names are resolved inside it; symlinks that escape are refused.
 log_dir = "/var/log/nginx"
 
+# Hash-chained audit + memory journal. Without it nothing is learned across restarts
+# and consumed approval tokens are forgotten. Keep it on durable storage, mode 0600.
+journal_path = "/var/lib/aegis/journal.jsonl"
+
 # File integrity monitoring may only hash paths inside these roots.
 fim_allowed_roots = ["/etc", "/usr/bin", "/usr/sbin", "/opt/app"]
 

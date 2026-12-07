@@ -42,6 +42,14 @@ Principles:
 4. **Evidence is data.** Attacker-influenced strings are wrapped in a random-nonce envelope
    after Unicode folding and instruction redaction.
 
+## Memory and audit journal
+
+`Journal` (append-only JSON lines, SHA-256 chain, fsync per entry) is the single source of truth.
+`PolicyEngine` writes every non-read decision and every consumed token to it; a live action whose
+record cannot be written is refused. `Intel` replays the journal into an index of incidents and
+indicators. The agent can only add strictness; a false-positive verdict needs a human token and
+makes the server refuse to block or quarantine that indicator.
+
 ## Evaluation order inside `PolicyEngine::evaluate`
 
 1. Validate `action` and `target` (1..=256 bytes, no control characters).
@@ -75,10 +83,11 @@ confinement, false-positive guard.
 
 | Layer | How it is verified |
 |---|---|
-| Policy kernel, sanitizer | 32 unit tests (`cargo test -p core-guardrails`) |
+| Policy kernel, sanitizer, journal, memory | 40 unit tests (`cargo test -p core-guardrails`) |
 | Skills | 59 unit tests with fakes for every backend |
 | nftables | real kernel test in a network namespace (`nft_live`) |
-| MCP wire protocol | `scripts/smoke_mcp.py` (14 checks: initialize, tools/list, behaviour) |
+| MCP wire protocol | `scripts/smoke_mcp.py` (22 checks: initialize, tools/list, guardrails, learning loop) |
+| Memory persistence | restart keeps human false-positive verdict and refuses token replay; edited journal stops startup |
 | HTTP transport | bearer 401/200, non-loopback bind refused, foreign `Host` 403 |
 | Live-mode gates | four independent signals required, each refusal tested by hand |
 | PostgreSQL executor, Docker quarantine | lab run on real PostgreSQL 17 + Docker: inspect, cancel, token-gated terminate, token replay refused, read-only role and auto-revert after TTL, network disconnect and restore |

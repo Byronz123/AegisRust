@@ -12,6 +12,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::PolicyConfig;
 use crate::error::GuardrailError;
 use crate::hitl::{self, TokenLedger};
+use crate::journal::{Journal, JournalEntry};
 
 /// Impact class of an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +83,7 @@ pub struct PolicyEngine {
     immutable_cidrs: Arc<Vec<IpNet>>,
     protected_ids: Arc<HashSet<String>>,
     state: Arc<Mutex<State>>,
+    journal: Arc<Journal>,
 }
 
 /// Identities that no AI decision may touch, regardless of configuration.
@@ -159,6 +161,7 @@ impl PolicyEngine {
 
         Ok(Self {
             config: Arc::new(config),
+            journal: Arc::new(Journal::in_memory(clock.clone())),
             clock,
             immutable_cidrs: Arc::new(nets),
             protected_ids: Arc::new(ids),
@@ -167,6 +170,66 @@ impl PolicyEngine {
                 ledger: TokenLedger::default(),
             })),
         })
+    }
+
+    /// Attach a journal. `past` are the entries already in it: consumed
+    /// approval tokens are re-loaded so a restart cannot re-enable a replay.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Arc<Journal>, past: &[JournalEntry]) -> Self {
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for e in past.iter().filter(|e| e.kind == "hitl_consumed") {
+                if let (Some(n), Some(x)) = (e.data["nonce"].as_str(), e.data["expiry"].as_u64()) {
+                    st.ledger.remember(n.to_owned(), x);
+                }
+            }
+        }
+        self.journal = journal;
+        self
+    }
+
+    /// The journal every decision is written to.
+    #[must_use]
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    /// Clock used by the engine.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Verify and consume a human token outside the normal action flow
+    /// (used for knowledge changes such as recording a false positive,
+    /// which must be human-only even in dry-run).
+    pub fn verify_human_approval(
+        &self,
+        action: &str,
+        target: &str,
+        token: &str,
+    ) -> Result<(), GuardrailError> {
+        validate_field("action", action)?;
+        validate_field("target", target)?;
+        let secret = self
+            .config
+            .hitl_secret
+            .as_ref()
+            .ok_or_else(|| GuardrailError::Config("hitl_secret is not configured".into()))?;
+        let (nonce, expiry) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.ledger.verify_and_consume(
+                secret,
+                action,
+                target,
+                token,
+                self.clock.now_unix(),
+                self.config.hitl_token_max_age_secs,
+            )?
+        };
+        self.journal
+            .append("hitl_consumed", serde_json::json!({"nonce": nonce, "expiry": expiry, "action": action, "target": target}))
+            .map(|_| ())
     }
 
     /// Read access to the active configuration.
@@ -247,7 +310,45 @@ impl PolicyEngine {
     /// The single gate every skill must pass before doing anything.
     ///
     /// Order: validate, circuit breaker, dry run, human approval.
+    ///
+    /// Every non read-only request is written to the journal. A live action
+    /// whose record cannot be written is refused (no unaudited changes).
     pub fn evaluate(&self, req: &ActionRequest<'_>) -> Result<Decision, GuardrailError> {
+        let mut consumed = None;
+        let out = self.evaluate_inner(req, &mut consumed);
+        if req.risk == RiskTier::ReadOnly {
+            return out;
+        }
+        if let Some((nonce, expiry)) = consumed {
+            self.journal.append(
+                "hitl_consumed",
+                serde_json::json!({"nonce": nonce, "expiry": expiry, "action": req.action, "target": req.target}),
+            )?;
+        }
+        let (result, detail) = match &out {
+            Ok(Decision::DryRun { ttl_secs, .. }) => ("dry_run", format!("ttl={ttl_secs}")),
+            Ok(Decision::Execute { ttl_secs }) => ("execute", format!("ttl={ttl_secs}")),
+            Err(e) => ("denied", e.to_string()),
+        };
+        let rec = self.journal.append(
+            "decision",
+            serde_json::json!({"action": req.action, "target": req.target, "risk": req.risk, "result": result, "detail": detail}),
+        );
+        match (out, rec) {
+            (Ok(Decision::Execute { .. }), Err(e)) => Err(e),
+            (out, Err(e)) => {
+                tracing::error!(error = %e, "journal_write_failed");
+                out
+            }
+            (out, Ok(_)) => out,
+        }
+    }
+
+    fn evaluate_inner(
+        &self,
+        req: &ActionRequest<'_>,
+        consumed: &mut Option<(String, u64)>,
+    ) -> Result<Decision, GuardrailError> {
         validate_field("action", req.action)?;
         validate_field("target", req.target)?;
 
@@ -306,14 +407,14 @@ impl PolicyEngine {
                 self.config.hitl_secret.as_ref().ok_or_else(|| {
                     GuardrailError::Config("hitl_secret is not configured".into())
                 })?;
-            state.ledger.verify_and_consume(
+            *consumed = Some(state.ledger.verify_and_consume(
                 secret,
                 req.action,
                 req.target,
                 token,
                 now,
                 self.config.hitl_token_max_age_secs,
-            )?;
+            )?);
         }
 
         tracing::warn!(
