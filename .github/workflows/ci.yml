@@ -1,0 +1,62 @@
+name: CI and security gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 2 * * *"   # daily advisory scan
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: No unsafe code anywhere
+        run: |
+          # Only code lines count; docs and the forbid attribute are fine.
+          if grep -rnE '\bunsafe\b' --include='*.rs' crates/ | grep -vE 'forbid\(unsafe_code\)|:[0-9]+:\s*//'; then
+            echo "unsafe found"; exit 1
+          fi
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+
+      - name: End-to-end MCP smoke test (stdio)
+        run: |
+          cargo build -p mcp-server --locked
+          python3 scripts/smoke_mcp.py target/debug/aegis-mcp-server
+
+      - name: Real nftables test in a throw-away network namespace
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+          BIN=$(cargo test -p skill-network-edge --test nft_live --no-run --locked --message-format=json \
+                | jq -r 'select(.executable != null) | .executable' | tail -1)
+          sudo unshare -n "$BIN" --ignored
+
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources

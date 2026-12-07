@@ -1,0 +1,24 @@
+[package]
+name = "core-guardrails"
+description = "AegisRust policy engine: allowlists, dry-run, circuit breaker, HITL tokens, prompt-injection sanitizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+ipnet.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true

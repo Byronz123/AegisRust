@@ -1,0 +1,6 @@
+# Lab policy: dry-run on, small blast radius.
+log_dir = "/tmp/aegis-lab-logs"
+
+[policy]
+dry_run = true
+max_actions_per_minute = 5

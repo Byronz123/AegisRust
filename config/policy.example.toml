@@ -1,0 +1,34 @@
+# AegisRust example configuration. Copy, edit, pass with --config.
+# Unknown keys are rejected on purpose (a typo must never weaken a safety rule).
+# The HITL secret is NOT stored here: export AEGIS_HITL_SECRET (>= 32 random bytes).
+
+# Directory the log scanner may read. Names are resolved inside it; symlinks that escape are refused.
+log_dir = "/var/log/nginx"
+
+# File integrity monitoring may only hash paths inside these roots.
+fim_allowed_roots = ["/etc", "/usr/bin", "/usr/sbin", "/opt/app"]
+
+[policy]
+# Leaving dry-run needs ALL of: dry_run = false here, the --live flag,
+# AEGIS_CONFIRM_LIVE=I_UNDERSTAND_THE_RISK and AEGIS_HITL_SECRET.
+dry_run = true
+
+# Blast radius: mutating requests per rolling 60 seconds (simulated ones count too).
+max_actions_per_minute = 5
+
+# Every temporary measure is clamped into this range.
+min_ttl_secs = 60
+max_ttl_secs = 3600
+
+# Longest validity of a human approval token.
+hitl_token_max_age_secs = 900
+
+# Never block RFC1918, CGNAT or ULA ranges. Loopback, link-local, multicast are always protected.
+protect_private_ranges = true
+
+# Add your office, VPN, monitoring and partner ranges.
+protected_cidrs = ["198.51.100.0/24"]
+
+# Added to the built-in list: root, postgres, replicator, replication, rdsadmin,
+# cloudsqladmin, systemd, kubelet, kube-system, kube-public, and any pg_* role.
+protected_identities = ["billing_service", "migration_user"]

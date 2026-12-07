@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-guardrails",
+    "crates/skill-network-edge",
+    "crates/skill-app-api",
+    "crates/skill-database",
+    "crates/skill-host-container",
+    "crates/mcp-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/Byronz123/AegisRust"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+# Pedantic lints that add noise without adding safety
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+unused_async_trait_impl = "allow" # trait impls must keep the async signature
+
+[workspace.dependencies]
+# Async + MCP
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "net", "signal"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+
+# Data + errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Security primitives
+regex = "1"
+unicode-normalization = "0.1"
+ipnet = { version = "2", features = ["serde"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+blake3 = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Skill integrations
+sqlparser = "0.59"
+
+# Internal crates
+core-guardrails = { path = "crates/core-guardrails" }
+skill-network-edge = { path = "crates/skill-network-edge" }
+skill-app-api = { path = "crates/skill-app-api" }
+skill-database = { path = "crates/skill-database" }
+skill-host-container = { path = "crates/skill-host-container" }

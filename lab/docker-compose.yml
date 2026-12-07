@@ -1,0 +1,17 @@
+# Red vs Blue lab. Only a throw-away PostgreSQL runs in Docker, published on loopback.
+# The MCP server runs on the host (stdio), so no extra network exposure is created.
+# The "attacker" is a psql session inside the database container: nothing leaves the host.
+services:
+  postgres-target:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: lab_admin
+      POSTGRES_PASSWORD: lab_only_password
+      POSTGRES_DB: app_db
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab_admin -d app_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 15

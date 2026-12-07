@@ -1,0 +1,27 @@
+[package]
+name = "skill-database"
+description = "AegisRust data layer skill: SQL AST risk analysis, cancel/terminate sessions, temporary read-only roles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Real PostgreSQL executor (sqlx). Off by default so the logic builds fast.
+postgres = ["dep:sqlx"]
+
+[dependencies]
+core-guardrails.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+sqlparser.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
