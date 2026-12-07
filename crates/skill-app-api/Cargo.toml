@@ -2,6 +2,7 @@
 name = "skill-app-api"
 description = "AegisRust application skill: OWASP pattern detection in HTTP logs and JWT session revocation"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

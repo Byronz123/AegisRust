@@ -2,6 +2,7 @@
 name = "mcp-server"
 description = "AegisRust MCP server: exposes every defensive skill to AI agents over stdio and Streamable HTTP"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -2,6 +2,7 @@
 name = "skill-database"
 description = "AegisRust data layer skill: SQL AST risk analysis, cancel/terminate sessions, temporary read-only roles"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

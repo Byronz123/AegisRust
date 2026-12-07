@@ -2,6 +2,7 @@
 name = "core-guardrails"
 description = "AegisRust policy engine: allowlists, dry-run, circuit breaker, HITL tokens, prompt-injection sanitizer"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

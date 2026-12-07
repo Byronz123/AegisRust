@@ -2,6 +2,7 @@
 name = "aegis-watch"
 description = "AegisRust watcher daemon: tails logs, watches database sessions and processes, notifies humans and triggers the defensive agent"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

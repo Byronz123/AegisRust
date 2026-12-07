@@ -2,6 +2,7 @@
 name = "aegis-notify"
 description = "AegisRust human notifications: Telegram, Slack and generic webhooks, secrets never logged"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

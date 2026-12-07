@@ -2,6 +2,7 @@
 name = "skill-host-container"
 description = "AegisRust host skill: file integrity, suspicious process audit, non-destructive container and pod quarantine"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
