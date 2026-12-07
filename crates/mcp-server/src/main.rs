@@ -3,6 +3,7 @@
 #![allow(unreachable_pub)] // binary crate: nothing is exported
 
 mod config;
+mod inbox;
 mod server;
 
 use std::net::SocketAddr;
@@ -149,8 +150,18 @@ async fn main() -> Result<()> {
         )),
         None => None,
     };
-    tracing::info!(dry_run = policy.is_dry_run(), "aegis_start");
-    let server = AegisServer::new(policy, intel, &cfg, pg);
+    if let Some(dir) = &cfg.approval_inbox_dir {
+        inbox::ensure_dir(dir).with_context(|| format!("approval inbox {}", dir.display()))?;
+    }
+    // A bad sink fails start-up: better than discovering it mid-incident.
+    let notifier = aegis_notify::Notifier::from_config(&cfg.notify).context("[notify] config")?;
+    tracing::info!(
+        dry_run = policy.is_dry_run(),
+        notify = notifier.is_enabled(),
+        approval_inbox = cfg.approval_inbox_dir.is_some(),
+        "aegis_start"
+    );
+    let server = AegisServer::new(policy, intel, &cfg, pg, Some(notifier));
 
     match cli.transport {
         Transport::Stdio => {

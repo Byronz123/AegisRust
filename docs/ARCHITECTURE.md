@@ -22,7 +22,15 @@ flowchart TD
         D["database: sqlparser AST, sqlx"] ; H["host-container: FIM, /proc, quarantine"]
     end
     Human["Human operator: aegis-approve"]
+    Watch["aegis-watch: tail, correlate, cooldown, journal"]
+    Notify["aegis-notify: Telegram / Slack / webhook"]
+    Inbox["approval inbox dir (0700, token files 0600)"]
 
+    L1 & L2 & L3 --> Watch
+    Watch -->|"alert"| Notify --> Human
+    Watch -->|"sanitised prompt, argv, no HITL secret"| A
+    T -->|"approval request id + command"| Notify
+    Human -->|"aegis-approve --request-id"| Inbox -->|"guardrails_check_approval, once"| A
     L1 & L2 & L3 --> Skills --> S --> T --> A
     A -->|"tool call"| T --> P
     Human -.->|"single-use token"| A
@@ -86,7 +94,8 @@ confinement, false-positive guard.
 | Policy kernel, sanitizer, journal, memory | 40 unit tests (`cargo test -p core-guardrails`) |
 | Skills | 59 unit tests with fakes for every backend |
 | nftables | real kernel test in a network namespace (`nft_live`) |
-| MCP wire protocol | `scripts/smoke_mcp.py` (22 checks: initialize, tools/list, guardrails, learning loop) |
+| MCP wire protocol | `scripts/smoke_mcp.py` (31 checks: initialize, tools/list, guardrails, learning loop, approval inbox, notification) |
+| Watcher | `crates/aegis-watch/tests/e2e.rs` (log attack to alert, notification, sanitised agent run, cooldown, rate limit, database and process sources) |
 | Memory persistence | restart keeps human false-positive verdict and refuses token replay; edited journal stops startup |
 | HTTP transport | bearer 401/200, non-loopback bind refused, foreign `Host` 403 |
 | Live-mode gates | four independent signals required, each refusal tested by hand |

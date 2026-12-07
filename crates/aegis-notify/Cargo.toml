@@ -1,0 +1,22 @@
+[package]
+name = "aegis-notify"
+description = "AegisRust human notifications: Telegram, Slack and generic webhooks, secrets never logged"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

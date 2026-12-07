@@ -1,0 +1,57 @@
+# aegis-watch example configuration. Unknown keys are rejected.
+# Validate with: aegis-watch --config watch.toml --check
+
+# Hash-chained journal of alerts and agent runs.
+# Must NOT be the MCP server's journal_path: two writers would break the chain.
+journal_path = "/var/lib/aegis-watch/watch.jsonl"
+
+poll_interval_secs = 5
+# The same IP / pid is reported (and handed to the agent) at most once per cooldown.
+cooldown_secs = 900
+
+[logs]
+# JSON lines or Apache/Nginx combined format. Absolute paths. Rotation is followed.
+files = ["/var/log/nginx/access.log"]
+from_start = false
+# Alert when one IP produces this many findings inside the window,
+# or immediately on a high-severity finding.
+min_findings = 5
+window_secs = 60
+min_severity = "medium"          # low | medium | high
+
+[database]
+# Needs DATABASE_URL in the environment, ideally a role with pg_read_all_stats only.
+enabled = false
+min_duration_ms = 5000
+score_threshold = 4              # assess_query score 1..=10
+
+[processes]
+# Reverse shells, deleted binaries, executables in /tmp, /var/tmp, /dev/shm.
+enabled = true
+
+[agent]
+# argv of a headless agent that has the AegisRust MCP server and skill configured.
+# "{prompt}" is replaced by the prompt; without it the prompt is sent on stdin.
+# No shell is involved. command[0] must be an absolute path.
+command = ["/usr/local/bin/claude", "-p", "{prompt}", "--allowedTools", "mcp__aegis__*"]
+timeout_secs = 600
+max_runs_per_hour = 6
+min_level = "warning"            # info | warning | critical
+batch_window_secs = 5
+# Removed from the agent's environment on top of AEGIS_HITL_SECRET, AEGIS_CONFIRM_LIVE,
+# DATABASE_URL and the notification secrets.
+scrub_env = []
+
+[notify]
+timeout_secs = 10
+
+[notify.telegram]
+chat_id = "-1001234567890"
+bot_token_env = "AEGIS_TELEGRAM_BOT_TOKEN"
+
+# [notify.slack]
+# webhook_url_env = "AEGIS_SLACK_WEBHOOK_URL"
+
+# [notify.webhook]
+# url = "https://alerts.example.com/aegis"
+# bearer_env = "AEGIS_WEBHOOK_BEARER"

@@ -10,7 +10,8 @@ when the server runs live. In dry-run every tier is simulated.
 | `guardrails_status` | dry-run flag, rate limit, TTL range, enabled features. Call first. |
 | `guardrails_check_target` | `kind` = `ip` \| `cidr` \| `identity`. Says if the target is protected. |
 | `guardrails_sanitize_payload` | Neutralise injection text and wrap in an untrusted envelope. |
-| `guardrails_request_approval` | Tells the human how to approve. Never returns a token. |
+| `guardrails_request_approval` | `action`, `target`, `justification`. Notifies humans, returns a `request_id`. Only for `edge_block_subnet_temporary`, `db_terminate_session`, `db_set_role_readonly_temp`, `container_quarantine_workload`. Never returns a token. |
+| `guardrails_check_approval` | `request_id`. Returns `pending`, `expired`, or `approved` with a single-use token for exactly that action and target. |
 
 ## Network edge
 

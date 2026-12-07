@@ -1,13 +1,23 @@
 //! `aegis-approve`: the human side of Human-in-the-Loop.
 //!
-//! Prints a short-lived token bound to one action and one target. The secret
+//! Issues a short-lived token bound to one action and one target. The secret
 //! comes only from `AEGIS_HITL_SECRET`, never from argv, so it stays out of
 //! shell history and process listings.
+//!
+//! Without `--request-id` the token is printed for the human to hand over.
+//! With `--request-id` it is dropped into the approval inbox, where the agent
+//! collects it with `guardrails_check_approval`.
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+// Shared with the server; this binary uses only the writing half.
+#[allow(dead_code, unreachable_pub)]
+#[path = "../inbox.rs"]
+mod inbox;
 
-use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use core_guardrails::{PolicyConfig, PolicyEngine, Secret};
 
@@ -27,6 +37,12 @@ struct Cli {
     /// Validity in seconds (capped by policy, default max 900).
     #[arg(long, default_value_t = 300)]
     ttl: u64,
+    /// Request id from the approval notification. Delivers to the inbox.
+    #[arg(long, requires = "inbox")]
+    request_id: Option<String>,
+    /// Approval inbox directory (the server's approval_inbox_dir).
+    #[arg(long, env = "AEGIS_APPROVAL_INBOX")]
+    inbox: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -39,6 +55,21 @@ fn main() -> Result<()> {
     };
     let engine = PolicyEngine::new(cfg)?;
     let token = engine.issue_approval_token(&cli.action, &cli.target, cli.ttl)?;
-    writeln!(std::io::stdout(), "{token}")?;
+    let mut out = std::io::stdout();
+    match (&cli.request_id, &cli.inbox) {
+        (Some(id), Some(dir)) => {
+            if !inbox::valid_request_id(id) {
+                bail!("--request-id must be the 32 hex characters from the notification");
+            }
+            inbox::ensure_dir(dir).with_context(|| format!("inbox {}", dir.display()))?;
+            inbox::write_token(dir, id, &token).context("write token")?;
+            writeln!(
+                out,
+                "approved {} on {} (request {id}); the agent will collect it",
+                cli.action, cli.target
+            )?;
+        }
+        _ => writeln!(out, "{token}")?,
+    }
     Ok(())
 }

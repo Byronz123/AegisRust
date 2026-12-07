@@ -15,7 +15,9 @@ everything starts in dry-run, and high-risk actions need a token issued by a hum
 | `skill-app-api` | Detects SQLi, XSS, SSRF, path traversal and command injection in HTTP logs (composite scoring, linear-time regexes), JWT revocation |
 | `skill-database` | AST-based SQL risk analysis (`sqlparser`), cancel/terminate sessions, temporary read-only roles (PostgreSQL) |
 | `skill-host-container` | File integrity monitoring (BLAKE3), suspicious process detection from `/proc`, Docker/Pod quarantine that keeps the workload alive for forensics |
-| `mcp-server` | `aegis-mcp-server` (26 tools; stdio and HTTP with bearer token) and `aegis-approve` (human approval CLI) |
+| `mcp-server` | `aegis-mcp-server` (27 tools; stdio and HTTP with bearer token) and `aegis-approve` (human approval CLI, optional approval inbox) |
+| `aegis-watch` | Always-on watcher daemon: tails access logs (rotation-aware), watches PostgreSQL sessions and processes, correlates findings, journals alerts, notifies humans and triggers the agent |
+| `aegis-notify` | Human notifications to Telegram, Slack and generic webhooks; secrets only from environment, never logged |
 | `skills/aegisrust` | **Skill for AI agents**: operating procedure, hard rules, tool reference, incident playbooks, learning loop, evals |
 
 ## Quick start
@@ -34,6 +36,39 @@ claude mcp add aegis -- /path/to/target/release/aegis-mcp-server --config config
 Give the agent its skill: copy `skills/aegisrust/` into the agent's skills directory
 (for example `~/.claude/skills/aegisrust/`) or point the agent at `skills/aegisrust/SKILL.md`.
 
+## Always on: watcher, notifications and approvals from your phone
+
+The MCP server only acts when an agent calls it. `aegis-watch` closes the loop:
+
+```text
+access logs / pg_stat_activity / /proc
+        -> aegis-watch (detect, correlate per IP, cooldown, journal)
+        -> Telegram / Slack / webhook alert for humans
+        -> agent CLI started with a sanitised prompt (rate-limited, timeout, no HITL secret)
+        -> agent uses aegis-mcp-server tools under the policy engine
+        -> high-risk step: guardrails_request_approval -> humans get the exact aegis-approve command
+        -> human runs it -> token lands in the approval inbox -> agent collects it once
+```
+
+```bash
+cargo build --release -p aegis-watch -p mcp-server
+cp config/watch.example.toml /etc/aegis/watch.toml        # edit paths, agent command, sinks
+aegis-watch --config /etc/aegis/watch.toml --check        # validates config and sinks
+aegis-watch --config /etc/aegis/watch.toml                # or use deploy/systemd/
+```
+
+* The watcher never mitigates anything itself; every action still goes through the policy engine.
+* The agent runs from an argv vector (no shell), with a timeout, a per-hour budget, and with
+  `AEGIS_HITL_SECRET`, `AEGIS_CONFIRM_LIVE`, `DATABASE_URL` and the notification secrets removed from
+  its environment, so it cannot approve its own actions.
+* When the budget is spent or the queue is full, humans are told which alerts nobody handled.
+* Notification secrets come only from environment variables (`AEGIS_TELEGRAM_BOT_TOKEN`,
+  `AEGIS_SLACK_WEBHOOK_URL`, ...). Only `https` endpoints are accepted (plain `http` only on loopback).
+  Messages carry the approve command and request id, never a token.
+
+Run the MCP server for the agent as its own service (HTTP transport, `deploy/systemd/`), so the
+server process holds the HITL secret and the agent process does not.
+
 ## Safe by default
 
 * Starts in **dry-run**. Going live needs four independent signals: `dry_run = false` in the config,
@@ -42,6 +77,9 @@ Give the agent its skill: copy `skills/aegisrust/` into the agent's skills direc
 
   ```bash
   AEGIS_HITL_SECRET=... aegis-approve --action db_terminate_session --target pid:4242 --ttl 300
+  # or, answering a notification, straight into the approval inbox:
+  AEGIS_HITL_SECRET=... aegis-approve --action db_terminate_session --target pid:4242 \
+      --request-id <id from the message> --inbox /var/lib/aegis/inbox
   ```
 * Protected targets cannot be touched by the AI: loopback, private ranges, link-local, cloud metadata,
   IPv4-mapped IPv6, critical roles and your own CIDRs.
@@ -69,8 +107,12 @@ More: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 
 
 ## Honest status
 
-Verified: 100 unit tests, a real nftables test inside a network namespace, an MCP stdio smoke test (22 checks),
+Verified: unit and integration tests across the workspace, a real nftables test inside a network namespace,
+an MCP stdio smoke test (31 checks, including the approval inbox round trip and the webhook notification),
+watcher end-to-end tests (real files, a real child process as the agent, a real HTTP receiver),
 HTTP auth checks, `clippy -D warnings` and `cargo audit`.
+**Telegram and Slack delivery is tested against local mock servers only**: the request format follows
+their public APIs, but it has not been run against the real services with real credentials.
 Verified against real services in the lab (2026-12-08): PostgreSQL 17 (inspect, cancel, token-gated terminate,
 token replay refused, read-only role with auto-revert) and Docker quarantine.
 **Not yet verified for real:** Kubernetes (`kubectl`) quarantine, which is only unit-tested with fakes.

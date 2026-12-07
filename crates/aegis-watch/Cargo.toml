@@ -1,0 +1,34 @@
+[package]
+name = "aegis-watch"
+description = "AegisRust watcher daemon: tails logs, watches database sessions and processes, notifies humans and triggers the defensive agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aegis-watch"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+core-guardrails.workspace = true
+aegis-notify.workspace = true
+skill-app-api.workspace = true
+skill-database = { workspace = true, features = ["postgres"] }
+skill-host-container.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+
+[dev-dependencies]
+axum.workspace = true

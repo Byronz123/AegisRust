@@ -20,6 +20,8 @@ workspace = true
 
 [dependencies]
 core-guardrails.workspace = true
+aegis-notify.workspace = true
+uuid.workspace = true
 skill-network-edge.workspace = true
 skill-app-api.workspace = true
 skill-database = { workspace = true, features = ["postgres"] }

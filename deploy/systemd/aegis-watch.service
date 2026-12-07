@@ -1,0 +1,24 @@
+# AegisRust watcher. Must NOT have AEGIS_HITL_SECRET in its environment file:
+# it starts the agent, and the agent must never be able to approve itself.
+[Unit]
+Description=AegisRust watcher (detect, notify, trigger agent)
+After=network-online.target aegis-mcp-server.service
+
+[Service]
+User=aegis-watch
+Group=aegis-watch
+# Holds notification secrets, the agent's own API key, AEGIS_HTTP_TOKEN for the agent's MCP client,
+# and optionally DATABASE_URL (pg_read_all_stats role). Mode 0600.
+EnvironmentFile=/etc/aegis/watch.env
+ExecStart=/usr/local/bin/aegis-watch --config /etc/aegis/watch.toml
+Restart=on-failure
+StateDirectory=aegis-watch
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/var/lib/aegis-watch
+# Needs read access to the access logs (e.g. group adm) and /proc.
+SupplementaryGroups=adm
+
+[Install]
+WantedBy=multi-user.target

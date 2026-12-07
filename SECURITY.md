@@ -27,6 +27,10 @@ rejected and may be reported.
 | HTTP transport: bearer token, loopback bind only, Host validation | manual curl checks (see `docs/ARCHITECTURE.md`) |
 | Tamper-evident audit journal; refuses to start on a broken chain | journal tests: edited line, deleted line |
 | Approval tokens cannot be replayed after a restart | `token_replay_is_refused_after_restart` |
+| The triggered agent cannot approve its own actions | `aegis-watch` removes `AEGIS_HITL_SECRET`, `AEGIS_CONFIRM_LIVE`, `DATABASE_URL` and notification secrets from the agent environment (`agent` tests, e2e `secret=absent`) |
+| Approval inbox cannot be used for path tricks or forged approvals | request ids are 32 hex chars; token files must be small regular files (no symlinks); tokens are still HMAC-verified and single use (`inbox` tests, smoke test) |
+| Notifications never carry tokens or secrets | sink secrets from environment only, redacted `Debug`, URLs stripped from errors, https only (`aegis-notify` tests, smoke test) |
+| Agent runs are bounded | argv only, timeout with `kill_on_drop`, per-hour budget, bounded queue (`agent` and e2e tests) |
 | Memory cannot be poisoned into trusting an attacker | agent cannot record false positives; human token required; server refuses to act on human-cleared indicators |
 
 ## Known limits (read these)
@@ -40,6 +44,11 @@ rejected and may be reported.
   from `audit_verify_chain` in an external system.
   The database read-only auto-revert is a task in the process; if the server dies before it
   fires, run `db_restore_role_writable` or `ALTER ROLE ... RESET default_transaction_read_only`.
+* Telegram and Slack delivery is verified against local mock servers only, not the real services.
+* Approval requests live in server memory: after a restart old `request_id`s are unknown (fail closed),
+  and token files for them stay unused in the inbox until they expire.
+* Anyone who can write to the approval inbox can only drop tokens; without the HITL secret those are
+  rejected. Keep the inbox owned by the operator account, mode 0700.
 * Not implemented yet: dynamic rate limiting, honeypot redirection, MySQL/Redis control,
   WAF API execution (request builder only), Kubernetes without `kubectl`.
 * The PostgreSQL executor and the Docker quarantine were run against real PostgreSQL 17 and Docker in the lab.

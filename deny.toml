@@ -7,6 +7,8 @@ version = 2
 allow = [
     "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0",
     "Zlib", "CC0-1.0", "MPL-2.0", "OpenSSL", "Apache-2.0 WITH LLVM-exception",
+    # webpki-roots (Mozilla CA bundle, via rustls)
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

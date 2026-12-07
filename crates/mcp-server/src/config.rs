@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use aegis_notify::NotifyConfig;
 use core_guardrails::PolicyConfig;
 use serde::Deserialize;
 
@@ -22,6 +23,13 @@ pub struct AppConfig {
     /// is learned across restarts, consumed tokens are forgotten).
     #[serde(default)]
     pub journal_path: Option<PathBuf>,
+    /// Directory where `aegis-approve --request-id` drops approval tokens.
+    /// Unset disables `guardrails_check_approval`.
+    #[serde(default)]
+    pub approval_inbox_dir: Option<PathBuf>,
+    /// Human notifications (Telegram, Slack, webhook). Empty = disabled.
+    #[serde(default)]
+    pub notify: NotifyConfig,
 }
 
 impl AppConfig {
@@ -46,5 +54,14 @@ mod tests {
         assert!(AppConfig::from_toml_str("logdir = \"x\"").is_err());
         assert!(AppConfig::from_toml_str("[policy]\ndry_runn = true").is_err());
         assert!(AppConfig::from_toml_str("").unwrap().policy.dry_run);
+        let n = AppConfig::from_toml_str(
+            "approval_inbox_dir = \"/run/aegis/inbox\"\n[notify.telegram]\nchat_id = \"42\"",
+        )
+        .unwrap();
+        assert_eq!(n.notify.telegram.unwrap().chat_id, "42");
+        assert!(
+            AppConfig::from_toml_str("[notify.telegram]\nchat_id = \"1\"\nbot_token = \"x\"")
+                .is_err()
+        );
     }
 }

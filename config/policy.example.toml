@@ -36,3 +36,25 @@ protected_cidrs = ["198.51.100.0/24"]
 # Added to the built-in list: root, postgres, replicator, replication, rdsadmin,
 # cloudsqladmin, systemd, kubelet, kube-system, kube-public, and any pg_* role.
 protected_identities = ["billing_service", "migration_user"]
+
+# ---- Approvals from anywhere (optional) ----
+# aegis-approve --request-id <id> --inbox <dir> drops the token here; the agent collects it
+# once with guardrails_check_approval. Owner-only directory (created with mode 0700).
+# approval_inbox_dir = "/var/lib/aegis/inbox"
+
+# ---- Human notifications (optional) ----
+# Approval requests and executed live actions are sent to every configured sink.
+# Secrets are read from the named environment variables, never from this file.
+# [notify]
+# timeout_secs = 10
+#
+# [notify.telegram]
+# chat_id = "-1001234567890"
+# bot_token_env = "AEGIS_TELEGRAM_BOT_TOKEN"
+#
+# [notify.slack]
+# webhook_url_env = "AEGIS_SLACK_WEBHOOK_URL"
+#
+# [notify.webhook]
+# url = "https://alerts.example.com/aegis"
+# bearer_env = "AEGIS_WEBHOOK_BEARER"

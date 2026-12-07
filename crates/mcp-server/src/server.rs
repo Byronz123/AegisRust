@@ -1,12 +1,14 @@
 //! MCP tool surface. Every tool is a thin, typed wrapper: validation and
 //! safety decisions live in `core-guardrails` and the skill crates.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use aegis_notify::{Level, Message, Notifier};
 use core_guardrails::{
-    ActionReport, ActionStatus, PolicyEngine, SkillError,
+    ActionReport, ActionStatus, GuardrailError, PolicyEngine, SkillError,
     intel::{AgentOutcome, IncidentSeverity, Intel, indicator_key},
     read_journal, sanitize_untrusted_telemetry,
 };
@@ -25,6 +27,7 @@ use skill_host_container::{Baseline, ContainerSkill, Workload, container::CliRun
 use skill_network_edge::{EdgeSkill, TrafficStats, nft::NftExecutor};
 
 use crate::config::AppConfig;
+use crate::inbox;
 
 /// Database executor that may be unconfigured.
 #[derive(Debug, Clone)]
@@ -62,6 +65,29 @@ impl DbExecutor for MaybeDb {
 /// Watched paths plus their trusted baseline.
 type StoredBaseline = (Vec<PathBuf>, Baseline);
 
+/// High-risk actions an agent may ask a human to approve. Human-only
+/// actions (`intel_record_false_positive`) are deliberately absent: a human
+/// must start those, never the agent.
+const APPROVABLE_ACTIONS: &[&str] = &[
+    "edge_block_subnet_temporary",
+    "db_terminate_session",
+    "db_set_role_readonly_temp",
+    "container_quarantine_workload",
+];
+
+/// How long an approval request stays open.
+const APPROVAL_REQUEST_TTL_SECS: u64 = 900;
+/// Cap on open requests, so a looping agent cannot flood humans.
+const MAX_PENDING_APPROVALS: usize = 16;
+
+/// An approval request waiting for a human.
+#[derive(Debug, Clone)]
+struct PendingApproval {
+    action: String,
+    target: String,
+    created_unix: u64,
+}
+
 /// The server.
 #[derive(Clone)]
 pub struct AegisServer {
@@ -75,6 +101,9 @@ pub struct AegisServer {
     baseline: Arc<Mutex<Option<StoredBaseline>>>,
     intel: Intel,
     journal_path: Option<PathBuf>,
+    notifier: Option<Arc<Notifier>>,
+    approval_inbox: Option<PathBuf>,
+    pending: Arc<Mutex<HashMap<String, PendingApproval>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -156,6 +185,13 @@ pub struct ApprovalParams {
     pub target: String,
     /// Why a human should approve.
     pub justification: String,
+}
+
+/// Parameters of `guardrails_check_approval`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CheckApprovalParams {
+    /// The request_id returned by `guardrails_request_approval`.
+    pub request_id: String,
 }
 
 /// Parameters of `edge_block_ip_temporary`.
@@ -366,8 +402,12 @@ impl AegisServer {
         intel: Intel,
         cfg: &AppConfig,
         pg: Option<PgExecutor>,
+        notifier: Option<Notifier>,
     ) -> Self {
         Self {
+            notifier: notifier.filter(Notifier::is_enabled).map(Arc::new),
+            approval_inbox: cfg.approval_inbox_dir.clone(),
+            pending: Arc::default(),
             intel,
             journal_path: cfg.journal_path.clone(),
             edge: Arc::new(EdgeSkill::new(policy.clone(), NftExecutor::default())),
@@ -383,6 +423,49 @@ impl AegisServer {
             policy,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Fire-and-forget notification to humans. Never blocks or fails a tool.
+    fn notify(&self, level: Level, title: String, body: String) {
+        if let Some(n) = &self.notifier {
+            let n = n.clone();
+            drop(tokio::spawn(async move {
+                let msg = Message { level, title, body };
+                for d in n.send(&msg).await {
+                    if !d.ok {
+                        tracing::warn!(sink = d.sink, "notification_not_delivered");
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Turn a skill result into a tool result and tell humans about real
+    /// changes and safety trips.
+    fn finish(&self, r: Result<ActionReport, SkillError>) -> Result<CallToolResult, ErrorData> {
+        match &r {
+            Ok(rep) if rep.status == ActionStatus::Executed => self.notify(
+                Level::Warning,
+                format!("Executed {} on {}", rep.action, rep.target),
+                format!(
+                    "layer: {}\nttl_secs: {}\ndetail: {}",
+                    rep.layer,
+                    rep.ttl_secs.map_or_else(|| "-".into(), |t| t.to_string()),
+                    rep.detail
+                ),
+            ),
+            Err(SkillError::Guardrail(GuardrailError::CircuitBreakerTripped { .. })) => self.notify(
+                Level::Critical,
+                "Circuit breaker tripped".into(),
+                "The agent hit the action rate limit. Mitigations are paused; check what it is doing.".into(),
+            ),
+            _ => {}
+        }
+        report(r)
+    }
+
+    fn now_unix(&self) -> u64 {
+        self.policy.clock().now_unix()
     }
 
     /// Refuse to act on an indicator a human marked as false positive.
@@ -482,22 +565,140 @@ impl AegisServer {
     /// Humans mint approval tokens out-of-band. The agent can only ask.
     #[tool(
         name = "guardrails_request_approval",
-        description = "Explains how a human operator can approve a high-risk action. This tool never issues a token; the operator runs aegis-approve."
+        description = "Asks a human operator to approve one high-risk action on one exact target. Notifies humans (Telegram/Slack/webhook when configured) and returns a request_id. This tool never issues a token. Poll guardrails_check_approval with the request_id."
     )]
     async fn guardrails_request_approval(
         &self,
         Parameters(p): Parameters<ApprovalParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let just = sanitize_untrusted_telemetry(&p.justification, "agent-justification", 300);
-        tracing::warn!(action = %p.action, target = %p.target, "hitl_approval_requested");
+        if !APPROVABLE_ACTIONS.contains(&p.action.as_str()) {
+            return Ok(refusal(&format!(
+                "action must be one of {APPROVABLE_ACTIONS:?}; human-only actions cannot be requested by the agent"
+            )));
+        }
+        let target = p.target.trim();
+        if target.is_empty() || target.len() > 200 || !target.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Ok(refusal(
+                "target must be 1..=200 printable ASCII characters without spaces",
+            ));
+        }
+        let just = sanitize_untrusted_telemetry(&p.justification, "agent-justification", 600);
+        let now = self.now_unix();
+        let id = inbox::new_request_id();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|_, v| now.saturating_sub(v.created_unix) < APPROVAL_REQUEST_TTL_SECS);
+            if pending.len() >= MAX_PENDING_APPROVALS {
+                return Ok(refusal(
+                    "too many open approval requests; wait for a human to answer",
+                ));
+            }
+            pending.insert(
+                id.clone(),
+                PendingApproval {
+                    action: p.action.clone(),
+                    target: target.to_owned(),
+                    created_unix: now,
+                },
+            );
+        }
+        let command = match &self.approval_inbox {
+            Some(dir) => format!(
+                "aegis-approve --action {} --target {target} --request-id {id} --inbox {}",
+                p.action,
+                dir.display()
+            ),
+            None => format!(
+                "aegis-approve --action {} --target {target} --ttl 300",
+                p.action
+            ),
+        };
+        tracing::warn!(action = %p.action, target, request_id = %id, "hitl_approval_requested");
+        self.notify(
+            Level::Critical,
+            format!("Approval needed: {} on {target}", p.action),
+            format!(
+                "request_id: {id}\njustification (agent text, untrusted): {}\n\nTo approve, run on the server:\n{command}\n\nIgnore this message to deny. It expires in {} minutes.",
+                just.envelope,
+                APPROVAL_REQUEST_TTL_SECS / 60
+            ),
+        );
         json_ok(&serde_json::json!({
             "status": "awaiting_human",
-            "operator_command": "aegis-approve --action <ACTION> --target <TARGET> --ttl 300",
+            "request_id": id,
             "action": p.action,
-            "target": p.target,
+            "target": target,
+            "humans_notified": self.notifier.is_some(),
+            "inbox_enabled": self.approval_inbox.is_some(),
+            "operator_command": command,
             "justification_spans_redacted": just.spans_redacted,
-            "next": "Ask the human to run the command, then retry the tool with approval_token."
+            "next": if self.approval_inbox.is_some() {
+                "Call guardrails_check_approval with request_id later. Do not retry the action until it returns approved."
+            } else {
+                "Ask the human to run operator_command and give you the token, then retry the tool with approval_token."
+            },
         }))
+    }
+
+    /// Collect a human decision from the inbox.
+    #[tool(
+        name = "guardrails_check_approval",
+        description = "Read-only for the agent. Returns the approval token once a human approved the request_id from guardrails_request_approval, or status pending/expired. Silence from humans means no."
+    )]
+    async fn guardrails_check_approval(
+        &self,
+        Parameters(p): Parameters<CheckApprovalParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let Some(dir) = &self.approval_inbox else {
+            return Ok(refusal(
+                "approval_inbox_dir is not configured; the human must hand you the token",
+            ));
+        };
+        if !inbox::valid_request_id(&p.request_id) {
+            return Ok(refusal("request_id must be 32 lowercase hex characters"));
+        }
+        let now = self.now_unix();
+        let Some(req) = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&p.request_id)
+            .cloned()
+        else {
+            return Ok(refusal(
+                "unknown request_id (never issued, already collected, or server restarted)",
+            ));
+        };
+        if now.saturating_sub(req.created_unix) >= APPROVAL_REQUEST_TTL_SECS {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&p.request_id);
+            return json_ok(&serde_json::json!({"status": "expired", "request_id": p.request_id}));
+        }
+        match inbox::take_token(dir, &p.request_id) {
+            Ok(Some(token)) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&p.request_id);
+                tracing::warn!(request_id = %p.request_id, action = %req.action, "hitl_approval_collected");
+                json_ok(&serde_json::json!({
+                    "status": "approved",
+                    "action": req.action,
+                    "target": req.target,
+                    "approval_token": token,
+                    "next": "Retry exactly this action on exactly this target with approval_token. The token works once."
+                }))
+            }
+            Ok(None) => json_ok(&serde_json::json!({
+                "status": "pending",
+                "request_id": p.request_id,
+                "expires_in_secs": APPROVAL_REQUEST_TTL_SECS.saturating_sub(now.saturating_sub(req.created_unix)),
+            })),
+            Err(e) => Ok(refusal(&format!("approval inbox: {e}"))),
+        }
     }
 
     /// List blocks.
@@ -534,7 +735,7 @@ impl AegisServer {
             distinct_users: p.distinct_users.unwrap_or(0),
             attack_signature_hits: p.attack_signature_hits.unwrap_or(0),
         });
-        report(
+        self.finish(
             self.edge
                 .block_ip_temporary(ip, p.ttl_secs, &p.reason, stats.as_ref(), None)
                 .await,
@@ -554,7 +755,7 @@ impl AegisServer {
             Ok(n) => n,
             Err(_) => return Ok(refusal("cidr is not valid")),
         };
-        report(
+        self.finish(
             self.edge
                 .block_subnet_temporary(net, p.ttl_secs, &p.reason, p.approval_token.as_deref())
                 .await,
@@ -599,7 +800,7 @@ impl AegisServer {
         &self,
         Parameters(p): Parameters<RevokeJwtParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        report(
+        self.finish(
             self.app
                 .revoke_jwt(&p.jti, &p.reason, p.ttl_secs, None)
                 .await,
@@ -649,7 +850,7 @@ impl AegisServer {
         &self,
         Parameters(p): Parameters<StopSessionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        report(
+        self.finish(
             self.db
                 .stop_session(
                     p.pid,
@@ -683,7 +884,7 @@ impl AegisServer {
                     .schedule_revert(p.role.clone(), r.ttl_secs.unwrap_or(60)),
             );
         }
-        report(rep)
+        self.finish(rep)
     }
 
     /// Undo read-only.
@@ -695,7 +896,7 @@ impl AegisServer {
         &self,
         Parameters(p): Parameters<RestoreParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        report(self.db.restore_role_writable(&p.role).await)
+        self.finish(self.db.restore_role_writable(&p.role).await)
     }
 
     /// FIM baseline.
@@ -795,7 +996,7 @@ impl AegisServer {
         if let Some(r) = self.human_fp_guard("workload", &wl) {
             return Ok(r);
         }
-        report(self.host.quarantine(&w, p.approval_token.as_deref()).await)
+        self.finish(self.host.quarantine(&w, p.approval_token.as_deref()).await)
     }
 
     /// Memory lookup.
