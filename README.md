@@ -1,60 +1,66 @@
 # AegisRust
 
-Toolkit **Blue Team** untuk AI agent, ditulis dalam Rust, diekspos lewat **Model Context Protocol (MCP)**.
-Murni defensif: tidak ada pemindaian keluar, eksploitasi, atau hack-back.
+A **defensive-only Blue Team toolkit for AI agents**, written in Rust and exposed over the
+**Model Context Protocol (MCP)**. No outbound scanning, no exploitation, no hack-back.
 
-*English: a defensive-only blue-team toolkit for AI agents, written in Rust and exposed over MCP.
-The model never holds authority: a deterministic policy engine decides, humans approve risky actions.*
+The model never holds authority: a deterministic policy engine decides what is allowed,
+everything starts in dry-run, and high-risk actions need a token issued by a human.
 
-## Isi
+## What is inside
 
-| Crate | Fungsi |
+| Crate | Purpose |
 |---|---|
-| `core-guardrails` | policy engine (dry-run default, allowlist, TTL, circuit breaker), token persetujuan manusia (HMAC, sekali pakai), sanitasi anti prompt-injection |
-| `skill-network-edge` | blokir IP/subnet sementara via nftables (JSON, timeout kernel), guard false-positive (shared NAT), builder request Cloudflare |
-| `skill-app-api` | deteksi SQLi/XSS/SSRF/path traversal/command injection dari log (skor komposit, linear-time), pencabutan JWT |
-| `skill-database` | analisis risiko SQL berbasis AST (`sqlparser`), cancel/terminate sesi, role read-only sementara (PostgreSQL) |
-| `skill-host-container` | FIM (BLAKE3), proses mencurigakan dari `/proc`, karantina Docker/Pod tanpa membunuh workload |
-| `mcp-server` | `aegis-mcp-server` (18 tool; stdio dan HTTP + bearer) dan `aegis-approve` (CLI persetujuan manusia) |
-| `skills/aegisrust` | **Skill untuk AI agent**: prosedur kerja, aturan keras, referensi tool, playbook |
+| `core-guardrails` | Policy engine (dry-run default, protected targets, TTL clamp, circuit breaker), single-use HMAC human approval tokens, prompt-injection sanitizer |
+| `skill-network-edge` | Temporary IP/subnet blocks via nftables (JSON interface, kernel-enforced timeout), false-positive guard for shared NAT, Cloudflare request builder |
+| `skill-app-api` | Detects SQLi, XSS, SSRF, path traversal and command injection in HTTP logs (composite scoring, linear-time regexes), JWT revocation |
+| `skill-database` | AST-based SQL risk analysis (`sqlparser`), cancel/terminate sessions, temporary read-only roles (PostgreSQL) |
+| `skill-host-container` | File integrity monitoring (BLAKE3), suspicious process detection from `/proc`, Docker/Pod quarantine that keeps the workload alive for forensics |
+| `mcp-server` | `aegis-mcp-server` (18 tools; stdio and HTTP with bearer token) and `aegis-approve` (human approval CLI) |
+| `skills/aegisrust` | **Skill for AI agents**: operating procedure, hard rules, tool reference, incident playbooks |
 
-## Mulai cepat
+## Quick start
 
 ```bash
 cargo build --release -p mcp-server
-python3 scripts/smoke_mcp.py target/release/aegis-mcp-server    # uji end-to-end
+python3 scripts/smoke_mcp.py target/release/aegis-mcp-server    # end-to-end check
 ```
 
-Daftarkan ke agent (contoh Claude Code):
+Register it with an agent (Claude Code example):
 
 ```bash
 claude mcp add aegis -- /path/to/target/release/aegis-mcp-server --config config/policy.example.toml
 ```
 
-Beri agent skill-nya: salin `skills/aegisrust/` ke direktori skills agent Anda
-(mis. `~/.claude/skills/aegisrust/`) atau arahkan agent ke `skills/aegisrust/SKILL.md`.
+Give the agent its skill: copy `skills/aegisrust/` into the agent's skills directory
+(for example `~/.claude/skills/aegisrust/`) or point the agent at `skills/aegisrust/SKILL.md`.
 
-## Keamanan secara bawaan
+## Safe by default
 
-* Mulai dalam **dry-run**. Mode live butuh empat sinyal: `dry_run = false` di config, flag `--live`,
-  `AEGIS_CONFIRM_LIVE=I_UNDERSTAND_THE_RISK`, dan `AEGIS_HITL_SECRET` (>= 32 byte).
-* Aksi berisiko tinggi butuh token dari manusia, terikat ke satu aksi dan satu target, kedaluwarsa, sekali pakai:
+* Starts in **dry-run**. Going live needs four independent signals: `dry_run = false` in the config,
+  the `--live` flag, `AEGIS_CONFIRM_LIVE=I_UNDERSTAND_THE_RISK`, and `AEGIS_HITL_SECRET` (at least 32 bytes).
+* High-risk actions need a human-issued token that is bound to one action and one target, expires, and works once:
 
   ```bash
   AEGIS_HITL_SECRET=... aegis-approve --action db_terminate_session --target pid:4242 --ttl 300
   ```
-* Target terlindungi (loopback, private, link-local, metadata cloud, IPv6-mapped, role kritis, CIDR Anda) tidak bisa disentuh AI.
-* Semua teks dari penyerang melewati sanitizer dan dibungkus envelope bernonce acak.
-* HTTP: hanya bind loopback, wajib `AEGIS_HTTP_TOKEN`, validasi `Host`. Pasang reverse proxy TLS di depannya.
+* Protected targets cannot be touched by the AI: loopback, private ranges, link-local, cloud metadata,
+  IPv4-mapped IPv6, critical roles and your own CIDRs.
+* All attacker-influenced text passes through the sanitizer and is wrapped in a random-nonce envelope.
+* HTTP transport binds to loopback only, requires `AEGIS_HTTP_TOKEN` and validates the `Host` header.
+  Put a TLS reverse proxy in front of it.
 
-Detail: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [lab/README.md](lab/README.md).
+More: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [lab/README.md](lab/README.md).
 
-## Status jujur
+## Honest status
 
-Terverifikasi: 92 unit test, test nftables nyata di network namespace, smoke test MCP (stdio), uji HTTP auth, `clippy -D warnings`.
-Diuji terhadap layanan nyata (lab, 8 Des 2026): PostgreSQL 17 (inspect, cancel, terminate dengan token, replay ditolak, role read-only + auto-revert) dan karantina Docker. **Belum** diuji nyata: `kubectl`/Kubernetes.
-Belum ada: rate limit dinamis, honeypot, MySQL/Redis, eksekusi WAF API. Lihat daftar lengkap di `SECURITY.md`.
+Verified: 92 unit tests, a real nftables test inside a network namespace, an MCP stdio smoke test,
+HTTP auth checks, `clippy -D warnings` and `cargo audit`.
+Verified against real services in the lab (2026-12-08): PostgreSQL 17 (inspect, cancel, token-gated terminate,
+token replay refused, read-only role with auto-revert) and Docker quarantine.
+**Not yet verified for real:** Kubernetes (`kubectl`) quarantine, which is only unit-tested with fakes.
+Not implemented yet: dynamic rate limiting, honeypot redirection, MySQL/Redis control and WAF API execution.
+The full list is in [SECURITY.md](SECURITY.md).
 
-## Lisensi
+## License
 
 Apache-2.0
