@@ -161,7 +161,7 @@ async fn main() -> Result<()> {
         approval_inbox = cfg.approval_inbox_dir.is_some(),
         "aegis_start"
     );
-    let server = AegisServer::new(policy, intel, &cfg, pg, Some(notifier));
+    let server = AegisServer::new(policy, intel, &cfg, pg, Some(notifier), &past);
 
     match cli.transport {
         Transport::Stdio => {

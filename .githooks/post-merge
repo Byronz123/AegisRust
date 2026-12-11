@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Trim the Cargo target directory after a pull. Runs in the background and
+# never blocks or fails git. Enable once per clone:
+#   git config core.hooksPath .githooks
+(scripts/cargo_gc.sh >/dev/null 2>&1 &)

@@ -35,6 +35,9 @@ pub struct WatchConfig {
     /// Agent to trigger. Unset = notify humans only.
     #[serde(default)]
     pub agent: Option<AgentConfig>,
+    /// Periodic external anchoring of hash-chained journals.
+    #[serde(default)]
+    pub anchor: Option<AnchorConfig>,
     /// Human notifications.
     #[serde(default)]
     pub notify: NotifyConfig,
@@ -146,6 +149,22 @@ pub struct AgentConfig {
     pub scrub_env: Vec<String>,
 }
 
+/// `[anchor]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorConfig {
+    /// Absolute paths of journals to verify and anchor (the MCP server's
+    /// `journal_path`, this watcher's own journal). Read only.
+    pub journals: Vec<PathBuf>,
+    /// Seconds between anchors. The first one is sent at start.
+    #[serde(default = "default_anchor_interval")]
+    pub interval_secs: u64,
+}
+
+fn default_anchor_interval() -> u64 {
+    86_400
+}
+
 fn default_poll() -> u64 {
     5
 }
@@ -210,8 +229,25 @@ impl WatchConfig {
         if self.database.score_threshold == 0 || self.database.score_threshold > 10 {
             bail!("database.score_threshold must be 1..=10");
         }
-        if self.logs.files.is_empty() && !self.database.enabled && !self.processes.enabled {
-            bail!("nothing to watch: set logs.files, database.enabled or processes.enabled");
+        if self.logs.files.is_empty()
+            && !self.database.enabled
+            && !self.processes.enabled
+            && self.anchor.is_none()
+        {
+            bail!(
+                "nothing to watch: set logs.files, database.enabled, processes.enabled or [anchor]"
+            );
+        }
+        if let Some(a) = &self.anchor {
+            if a.journals.is_empty() || a.journals.len() > 8 {
+                bail!("anchor.journals must list 1..=8 files");
+            }
+            if let Some(p) = a.journals.iter().find(|p| !p.is_absolute()) {
+                bail!("anchor journal path must be absolute: {}", p.display());
+            }
+            if !(300..=604_800).contains(&a.interval_secs) {
+                bail!("anchor.interval_secs must be 300..=604800");
+            }
         }
         if let Some(a) = &self.agent {
             match a.command.first() {

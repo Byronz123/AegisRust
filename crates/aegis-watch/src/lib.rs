@@ -9,16 +9,18 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod anchor;
 pub mod config;
 pub mod correlate;
 pub mod tail;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_notify::{Level, Message, Notifier};
-use core_guardrails::{Clock, Journal};
+use core_guardrails::{Clock, Journal, JournalEntry};
 use skill_app_api::{analyze_event, parse_line};
 use skill_database::{DbExecutor, assess_query};
 use skill_host_container::scan_proc;
@@ -66,6 +68,8 @@ pub struct Watcher<D: DbExecutor> {
     journal: Arc<Journal>,
     notifier: Arc<Notifier>,
     agent_tx: Option<mpsc::Sender<Alert>>,
+    anchors: HashMap<PathBuf, anchor::Anchor>,
+    next_anchor_due: u64,
 }
 
 impl<D: DbExecutor> std::fmt::Debug for Watcher<D> {
@@ -106,7 +110,101 @@ impl<D: DbExecutor> Watcher<D> {
             journal,
             notifier,
             agent_tx,
+            anchors: HashMap::new(),
+            next_anchor_due: 0,
             cfg,
+        }
+    }
+
+    /// Restore the last anchors from this watcher's own journal, so a
+    /// restart cannot be used to make it forget what it saw.
+    #[must_use]
+    pub fn with_history(mut self, past: &[JournalEntry]) -> Self {
+        self.anchors = anchor::replay(past);
+        self
+    }
+
+    /// Verify and anchor every configured journal when due.
+    async fn run_anchors(&mut self, now: u64) {
+        let Some(cfg) = self.cfg.anchor.clone() else {
+            return;
+        };
+        if now < self.next_anchor_due {
+            return;
+        }
+        self.next_anchor_due = now.saturating_add(cfg.interval_secs);
+        for path in cfg.journals {
+            let prev = self.anchors.get(&path).cloned();
+            let p2 = path.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                anchor::check(&p2, prev.as_ref())
+            })
+            .await
+            {
+                Ok(o) => o,
+                Err(e) => anchor::AnchorOutcome::Broken {
+                    error: e.to_string(),
+                },
+            };
+            let shown = path.display().to_string();
+            match outcome {
+                anchor::AnchorOutcome::Ok { head } => {
+                    journal(
+                        &self.journal,
+                        anchor::ANCHOR_KIND,
+                        serde_json::json!({"path": shown, "seq": head.seq, "hash": head.hash}),
+                    );
+                    notify(
+                        &self.notifier,
+                        Level::Info,
+                        format!("Journal anchor: {shown}"),
+                        format!(
+                            "entries: {}
+head hash: {}
+
+Keep this message. It proves the journal had this head at this time;                              a later truncation or rewrite will not match it.",
+                            head.seq, head.hash
+                        ),
+                    );
+                    self.anchors.insert(path, head);
+                }
+                anchor::AnchorOutcome::Broken { error } => {
+                    tracing::error!(path = %shown, error = %error, "journal_broken");
+                    journal(
+                        &self.journal,
+                        "journal_tamper",
+                        serde_json::json!({"path": shown, "error": error}),
+                    );
+                    notify(
+                        &self.notifier,
+                        Level::Critical,
+                        format!("Journal integrity FAILED: {shown}"),
+                        format!(
+                            "{error}
+
+The audit trail may have been tampered with. Investigate before trusting it."
+                        ),
+                    );
+                }
+                anchor::AnchorOutcome::Rewritten { detail } => {
+                    tracing::error!(path = %shown, detail = %detail, "journal_rewritten");
+                    journal(
+                        &self.journal,
+                        "journal_tamper",
+                        serde_json::json!({"path": shown, "error": detail}),
+                    );
+                    notify(
+                        &self.notifier,
+                        Level::Critical,
+                        format!("Journal truncated or rewritten: {shown}"),
+                        format!(
+                            "{detail}
+
+Compare with the last 'Journal anchor' message. Treat this host as compromised until explained."
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -154,6 +252,8 @@ impl<D: DbExecutor> Watcher<D> {
                 Err(e) => tracing::warn!(error = %e, "db_watch_failed"),
             }
         }
+
+        self.run_anchors(now).await;
 
         let fresh: Vec<Alert> = raw
             .into_iter()

@@ -108,6 +108,8 @@ More: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 
 ## Honest status
 
 Verified: unit and integration tests across the workspace, a real nftables test inside a network namespace,
+the server running **live** inside a throw-away network namespace (`scripts/live_ns_smoke.py`: real kernel
+block, refusals still enforced, notification of the executed action),
 an MCP stdio smoke test (31 checks, including the approval inbox round trip and the webhook notification),
 watcher end-to-end tests (real files, a real child process as the agent, a real HTTP receiver),
 HTTP auth checks, `clippy -D warnings` and `cargo audit`.
@@ -118,6 +120,16 @@ token replay refused, read-only role with auto-revert) and Docker quarantine.
 **Not yet verified for real:** Kubernetes (`kubectl`) quarantine, which is only unit-tested with fakes.
 Not implemented yet: dynamic rate limiting, honeypot redirection, MySQL/Redis control and WAF API execution.
 The full list is in [SECURITY.md](SECURITY.md).
+
+## Keeping disk usage down
+
+Rust build output grows quickly. The workspace profiles keep debug info small (none for dependencies),
+and `scripts/cargo_gc.sh` trims the target directory: it drops incremental caches, artifacts not rebuilt
+for 7 days, and the whole directory above 3 GB (`AEGIS_TARGET_MAX_MB`, `AEGIS_TARGET_MAX_AGE_DAYS`).
+It only touches directories that carry Cargo's `CACHEDIR.TAG`.
+
+* `scripts/check.sh` runs every check and trims afterwards, even when a check fails.
+* `git config core.hooksPath .githooks` trims in the background after each pull or branch switch.
 
 ## License
 

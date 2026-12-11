@@ -42,6 +42,13 @@ batch_window_secs = 5
 # DATABASE_URL and the notification secrets.
 scrub_env = []
 
+[anchor]
+# Verify these hash-chained journals and send each head hash to the notification sinks,
+# so truncation or a rewrite on this host is detectable later. First anchor at start.
+# The watcher only reads them; give its user read access (for example a shared group).
+journals = ["/var/lib/aegis/journal.jsonl", "/var/lib/aegis-watch/watch.jsonl"]
+interval_secs = 86400
+
 [notify]
 timeout_secs = 10
 

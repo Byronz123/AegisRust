@@ -38,15 +38,17 @@ rejected and may be reported.
 * Prompt-injection filtering is **defence in depth, not a guarantee**. The real boundary is that
   the engine, not the model, decides what is allowed.
 * Without `journal_path` the approval ledger, incident memory and audit trail are in memory and lost on
-  restart. With it, consumed tokens and memory survive restarts and tampering is detected. The JWT deny
-  list is still in memory only.
-* A hash chain cannot detect truncation of the newest entries on its own: anchor the `head` hash
-  from `audit_verify_chain` in an external system.
+  restart. With it, consumed tokens, memory, the JWT deny list and open approval requests survive
+  restarts, and tampering is detected.
+* A hash chain cannot detect truncation of the newest entries on its own. Configure `[anchor]` in
+  `aegis-watch`: it verifies the journals periodically, sends each head hash to your notification
+  sinks (off this host) and raises a critical alert when a journal is truncated or rewritten.
+  Without it, anchor the `head` from `audit_verify_chain` in an external system yourself.
   The database read-only auto-revert is a task in the process; if the server dies before it
   fires, run `db_restore_role_writable` or `ALTER ROLE ... RESET default_transaction_read_only`.
 * Telegram and Slack delivery is verified against local mock servers only, not the real services.
-* Approval requests live in server memory: after a restart old `request_id`s are unknown (fail closed),
-  and token files for them stay unused in the inbox until they expire.
+* Open approval requests are replayed from the journal on restart and still expire after 15 minutes.
+  Without `journal_path` they are lost on restart (fail closed).
 * Anyone who can write to the approval inbox can only drop tokens; without the HITL secret those are
   rejected. Keep the inbox owned by the operator account, mode 0700.
 * Not implemented yet: dynamic rate limiting, honeypot redirection, MySQL/Redis control,

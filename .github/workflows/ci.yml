@@ -47,6 +47,11 @@ jobs:
                 | jq -r 'select(.executable != null) | .executable' | tail -1)
           sudo unshare -n "$BIN" --ignored
 
+      - name: Live server in a throw-away network namespace (real block + notification)
+        run: |
+          D=$(mktemp -d)
+          sudo unshare -n sh -c "ip link set lo up && python3 scripts/live_ns_smoke.py target/debug/aegis-mcp-server $D"
+
   audit:
     runs-on: ubuntu-latest
     permissions:

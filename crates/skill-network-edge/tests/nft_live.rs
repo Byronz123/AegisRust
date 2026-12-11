@@ -12,11 +12,9 @@ use skill_network_edge::{EdgeExecutor, EdgeSkill, nft::NftExecutor};
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN; run inside `unshare -Urn`"]
 async fn blocks_with_kernel_timeout_and_lists() {
+    // No explicit bootstrap: the first block must create the table itself
+    // (this is how the server uses the executor on a fresh host).
     let nft = NftExecutor::default();
-    nft.bootstrap()
-        .await
-        .expect("bootstrap table, sets and chain");
-    nft.bootstrap().await.expect("bootstrap is idempotent");
 
     let cfg = PolicyConfig {
         dry_run: false,
@@ -44,4 +42,25 @@ async fn blocks_with_kernel_timeout_and_lists() {
         "{list:?}"
     );
     assert!(list.iter().any(|l| l.starts_with("2001:db8::")), "{list:?}");
+
+    // A restarted server (new executor) must not duplicate the drop rules
+    // or lose existing blocks.
+    let again = NftExecutor::default();
+    again.bootstrap().await.unwrap();
+    let out = std::process::Command::new("nft")
+        .args(["-j", "list", "chain", "inet", "aegis", "input"])
+        .output()
+        .unwrap();
+    let rules = String::from_utf8_lossy(&out.stdout)
+        .matches("\"rule\"")
+        .count();
+    assert_eq!(rules, 2, "one drop rule per address family");
+    assert!(
+        again
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("203.0.113.5"))
+    );
 }

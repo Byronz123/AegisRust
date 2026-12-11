@@ -12,7 +12,7 @@ use aegis_watch::{
 };
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use core_guardrails::{Clock, Journal, SystemClock};
+use core_guardrails::{Clock, Journal, JournalEntry, SystemClock};
 use skill_database::pg::PgExecutor;
 use tokio::sync::mpsc;
 
@@ -37,14 +37,12 @@ struct Cli {
     database_url: Option<String>,
 }
 
-fn open_journal(cfg: &WatchConfig, clock: &Arc<dyn Clock>) -> Result<Journal> {
+fn open_journal(cfg: &WatchConfig, clock: &Arc<dyn Clock>) -> Result<(Journal, Vec<JournalEntry>)> {
     if let Some(p) = &cfg.journal_path {
-        Ok(Journal::open(p, clock.clone())
-            .with_context(|| format!("journal {}", p.display()))?
-            .0)
+        Journal::open(p, clock.clone()).with_context(|| format!("journal {}", p.display()))
     } else {
         tracing::warn!("no journal_path: alerts are not recorded across restarts");
-        Ok(Journal::in_memory(clock.clone()))
+        Ok((Journal::in_memory(clock.clone()), Vec::new()))
     }
 }
 
@@ -70,6 +68,19 @@ fn scrub_list(cfg: &WatchConfig) -> Vec<String> {
         scrub.push(b);
     }
     scrub
+}
+
+async fn connect_db(cli: &Cli, cfg: &WatchConfig) -> Result<Option<PgExecutor>> {
+    match (&cli.database_url, cfg.database.enabled) {
+        (Some(url), true) => Ok(Some(PgExecutor::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(url)
+                .await
+                .context("connect database")?,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 #[tokio::main]
@@ -100,17 +111,9 @@ async fn main() -> Result<()> {
     }
 
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let journal = Arc::new(open_journal(&cfg, &clock)?);
-    let db = match (&cli.database_url, cfg.database.enabled) {
-        (Some(url), true) => Some(PgExecutor::new(
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect(url)
-                .await
-                .context("connect database")?,
-        )),
-        _ => None,
-    };
+    let (journal, past) = open_journal(&cfg, &clock)?;
+    let journal = Arc::new(journal);
+    let db = connect_db(&cli, &cfg).await?;
 
     let agent_tx = match &cfg.agent {
         Some(a) => {
@@ -154,7 +157,7 @@ async fn main() -> Result<()> {
         notify = notifier.is_enabled(),
         "aegis_watch_start"
     );
-    let mut watcher = Watcher::new(cfg, db, journal, notifier, tx);
+    let mut watcher = Watcher::new(cfg, db, journal, notifier, tx).with_history(&past);
 
     if cli.once {
         let alerts = watcher.tick(clock.now_unix()).await;

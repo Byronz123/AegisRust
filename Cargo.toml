@@ -82,3 +82,18 @@ skill-app-api = { path = "crates/skill-app-api" }
 skill-database = { path = "crates/skill-database" }
 skill-host-container = { path = "crates/skill-host-container" }
 aegis-notify = { path = "crates/aegis-notify" }
+
+# Keep target/ small: no debug info for dependencies, line tables only for
+# our own crates (enough for backtraces with file and line). Together with
+# scripts/cargo_gc.sh this keeps a full workspace build well under 1 GB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+strip = "debuginfo"

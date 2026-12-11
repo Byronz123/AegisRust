@@ -11,4 +11,6 @@ pub mod revoke;
 
 pub use detect::{Category, Finding, LogEvent, Severity, analyze_event};
 pub use logs::{parse_line, read_tail};
-pub use revoke::{AppSkill, InMemoryRevocations, RevocationStore};
+pub use revoke::{
+    AppSkill, InMemoryRevocations, JWT_REVOKED_KIND, JournaledRevocations, RevocationStore,
+};

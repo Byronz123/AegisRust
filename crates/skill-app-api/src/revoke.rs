@@ -4,9 +4,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use core_guardrails::{
-    ActionReport, ActionRequest, ActionStatus, Clock, Decision, PolicyEngine, RiskTier, SkillError,
-    SystemClock,
+    ActionReport, ActionRequest, ActionStatus, Clock, Decision, Journal, JournalEntry,
+    PolicyEngine, RiskTier, SkillError, SystemClock,
 };
+
+/// Journal entry kind written for every executed revocation.
+pub const JWT_REVOKED_KIND: &str = "jwt_revoked";
 
 /// Deny-list backend. Production uses Redis or the app's own cache.
 pub trait RevocationStore: Send + Sync {
@@ -60,6 +63,60 @@ impl RevocationStore for InMemoryRevocations {
         let now = self.clock.now_unix();
         let map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(map.get(jti).is_some_and(|exp| *exp > now))
+    }
+}
+
+impl InMemoryRevocations {
+    fn insert_until(&self, jti: &str, expires: u64) {
+        let now = self.clock.now_unix();
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, exp| *exp > now);
+        if expires > now {
+            map.insert(jti.to_owned(), expires);
+        }
+    }
+}
+
+/// Deny list that survives restarts: every revocation is written to the
+/// hash-chained journal first and replayed on start. A revocation whose
+/// record cannot be written is refused (fail closed).
+#[derive(Debug, Clone)]
+pub struct JournaledRevocations {
+    mem: InMemoryRevocations,
+    journal: Arc<Journal>,
+}
+
+impl JournaledRevocations {
+    /// Rebuild the live part of the deny list from `past` journal entries.
+    #[must_use]
+    pub fn new(journal: Arc<Journal>, past: &[JournalEntry], clock: Arc<dyn Clock>) -> Self {
+        let mem = InMemoryRevocations::with_clock(clock);
+        for e in past.iter().filter(|e| e.kind == JWT_REVOKED_KIND) {
+            if let (Some(jti), Some(exp)) = (e.data["jti"].as_str(), e.data["expires"].as_u64())
+                && valid_jti(jti)
+            {
+                mem.insert_until(jti, exp);
+            }
+        }
+        Self { mem, journal }
+    }
+}
+
+impl RevocationStore for JournaledRevocations {
+    async fn revoke(&self, jti: &str, ttl_secs: u64) -> Result<(), SkillError> {
+        let expires = self.mem.clock.now_unix().saturating_add(ttl_secs);
+        self.journal
+            .append(
+                JWT_REVOKED_KIND,
+                serde_json::json!({"jti": jti, "expires": expires}),
+            )
+            .map_err(|e| SkillError::Backend(format!("revocation not recorded: {e}")))?;
+        self.mem.insert_until(jti, expires);
+        Ok(())
+    }
+
+    async fn is_revoked(&self, jti: &str) -> Result<bool, SkillError> {
+        self.mem.is_revoked(jti).await
     }
 }
 
@@ -183,5 +240,55 @@ mod tests {
         for bad in ["", "a b", "a;b", "../x", &"x".repeat(129)] {
             assert!(s.revoke_jwt(bad, "r", 60, None).await.is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn journaled_deny_list_survives_restart_and_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "aegis-jwt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.jsonl");
+        let clock = Arc::new(ManualClock::new(10_000));
+        {
+            let (j, past) = Journal::open(&path, clock.clone()).unwrap();
+            let store = JournaledRevocations::new(Arc::new(j), &past, clock.clone());
+            store.revoke("jti-a", 600).await.unwrap();
+            store.revoke("jti-b", 60).await.unwrap();
+        }
+        clock.advance(120);
+        let (j, past) = Journal::open(&path, clock.clone()).unwrap();
+        let store = JournaledRevocations::new(Arc::new(j), &past, clock.clone());
+        assert!(store.is_revoked("jti-a").await.unwrap(), "survives restart");
+        assert!(
+            !store.is_revoked("jti-b").await.unwrap(),
+            "expired entry not revived"
+        );
+        clock.advance(600);
+        assert!(!store.is_revoked("jti-a").await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replay_ignores_malformed_entries() {
+        let clock = Arc::new(ManualClock::new(1));
+        let j = Arc::new(Journal::in_memory(clock.clone()));
+        let bad = j
+            .append(
+                JWT_REVOKED_KIND,
+                serde_json::json!({"jti": "../x", "expires": 99}),
+            )
+            .unwrap();
+        let store = JournaledRevocations::new(j, &[bad], clock);
+        assert_eq!(
+            store.mem.inner.lock().unwrap().len(),
+            0,
+            "invalid jti from a journal is never trusted"
+        );
     }
 }

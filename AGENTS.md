@@ -24,4 +24,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build -p mcp-server && python3 scripts/smoke_mcp.py target/debug/aegis-mcp-server
 ```
+`scripts/check.sh` runs all of these and then trims the target directory with `scripts/cargo_gc.sh`.
+Changes to `skill-network-edge` or live execution paths: also run
+`unshare -Urn sh -c "ip link set lo up && python3 scripts/live_ns_smoke.py target/debug/aegis-mcp-server $(mktemp -d)"`.
+
 Report which of these you actually ran and their results. Do not claim a check you did not run.

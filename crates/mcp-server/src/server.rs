@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use aegis_notify::{Level, Message, Notifier};
 use core_guardrails::{
-    ActionReport, ActionStatus, GuardrailError, PolicyEngine, SkillError,
+    ActionReport, ActionStatus, GuardrailError, JournalEntry, PolicyEngine, SkillError,
     intel::{AgentOutcome, IncidentSeverity, Intel, indicator_key},
     read_journal, sanitize_untrusted_telemetry,
 };
@@ -21,7 +21,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use serde::{Deserialize, Serialize};
-use skill_app_api::{AppSkill, InMemoryRevocations, Severity, read_tail};
+use skill_app_api::{AppSkill, JournaledRevocations, Severity, read_tail};
 use skill_database::{DbExecutor, DbSession, DbSkill, pg::PgExecutor};
 use skill_host_container::{Baseline, ContainerSkill, Workload, container::CliRuntime, scan_proc};
 use skill_network_edge::{EdgeSkill, TrafficStats, nft::NftExecutor};
@@ -80,6 +80,46 @@ const APPROVAL_REQUEST_TTL_SECS: u64 = 900;
 /// Cap on open requests, so a looping agent cannot flood humans.
 const MAX_PENDING_APPROVALS: usize = 16;
 
+/// Journal kinds for the approval inbox, so open requests survive restarts.
+const APPROVAL_REQUESTED_KIND: &str = "approval_requested";
+const APPROVAL_CLOSED_KIND: &str = "approval_closed";
+
+/// Rebuild the still-open approval requests from the journal.
+fn replay_pending(past: &[JournalEntry], now: u64) -> HashMap<String, PendingApproval> {
+    let mut open = HashMap::new();
+    for e in past {
+        let Some(id) = e.data["request_id"].as_str() else {
+            continue;
+        };
+        if !inbox::valid_request_id(id) {
+            continue;
+        }
+        match e.kind.as_str() {
+            APPROVAL_REQUESTED_KIND => {
+                if let (Some(action), Some(target)) =
+                    (e.data["action"].as_str(), e.data["target"].as_str())
+                    && APPROVABLE_ACTIONS.contains(&action)
+                {
+                    open.insert(
+                        id.to_owned(),
+                        PendingApproval {
+                            action: action.to_owned(),
+                            target: target.to_owned(),
+                            created_unix: e.ts,
+                        },
+                    );
+                }
+            }
+            APPROVAL_CLOSED_KIND => {
+                open.remove(id);
+            }
+            _ => {}
+        }
+    }
+    open.retain(|_, v| now.saturating_sub(v.created_unix) < APPROVAL_REQUEST_TTL_SECS);
+    open
+}
+
 /// An approval request waiting for a human.
 #[derive(Debug, Clone)]
 struct PendingApproval {
@@ -93,7 +133,7 @@ struct PendingApproval {
 pub struct AegisServer {
     policy: PolicyEngine,
     edge: Arc<EdgeSkill<NftExecutor>>,
-    app: Arc<AppSkill<InMemoryRevocations>>,
+    app: Arc<AppSkill<JournaledRevocations>>,
     db: Arc<DbSkill<MaybeDb>>,
     host: Arc<ContainerSkill<CliRuntime>>,
     log_dir: Option<PathBuf>,
@@ -403,18 +443,19 @@ impl AegisServer {
         cfg: &AppConfig,
         pg: Option<PgExecutor>,
         notifier: Option<Notifier>,
+        past: &[JournalEntry],
     ) -> Self {
+        let now = policy.clock().now_unix();
+        let revocations =
+            JournaledRevocations::new(policy.journal().clone(), past, policy.clock().clone());
         Self {
             notifier: notifier.filter(Notifier::is_enabled).map(Arc::new),
             approval_inbox: cfg.approval_inbox_dir.clone(),
-            pending: Arc::default(),
+            pending: Arc::new(Mutex::new(replay_pending(past, now))),
             intel,
             journal_path: cfg.journal_path.clone(),
             edge: Arc::new(EdgeSkill::new(policy.clone(), NftExecutor::default())),
-            app: Arc::new(AppSkill::new(
-                policy.clone(),
-                InMemoryRevocations::default(),
-            )),
+            app: Arc::new(AppSkill::new(policy.clone(), revocations)),
             db: Arc::new(DbSkill::new(policy.clone(), MaybeDb(pg))),
             host: Arc::new(ContainerSkill::new(policy.clone(), CliRuntime::default())),
             log_dir: cfg.log_dir.clone(),
@@ -462,6 +503,20 @@ impl AegisServer {
             _ => {}
         }
         report(r)
+    }
+
+    /// Forget an approval request, here and in the journal.
+    fn close_request(&self, id: &str, outcome: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Err(e) = self.policy.journal().append(
+            APPROVAL_CLOSED_KIND,
+            serde_json::json!({"request_id": id, "outcome": outcome}),
+        ) {
+            tracing::error!(error = %e, request_id = id, "approval_close_not_recorded");
+        }
     }
 
     fn now_unix(&self) -> u64 {
@@ -594,6 +649,13 @@ impl AegisServer {
                     "too many open approval requests; wait for a human to answer",
                 ));
             }
+            // Fail closed: an approval request that leaves no audit record is refused.
+            if let Err(e) = self.policy.journal().append(
+                APPROVAL_REQUESTED_KIND,
+                serde_json::json!({"request_id": id, "action": p.action, "target": target}),
+            ) {
+                return Ok(refusal(&format!("approval request not recorded: {e}")));
+            }
             pending.insert(
                 id.clone(),
                 PendingApproval {
@@ -671,18 +733,12 @@ impl AegisServer {
             ));
         };
         if now.saturating_sub(req.created_unix) >= APPROVAL_REQUEST_TTL_SECS {
-            self.pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&p.request_id);
+            self.close_request(&p.request_id, "expired");
             return json_ok(&serde_json::json!({"status": "expired", "request_id": p.request_id}));
         }
         match inbox::take_token(dir, &p.request_id) {
             Ok(Some(token)) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&p.request_id);
+                self.close_request(&p.request_id, "collected");
                 tracing::warn!(request_id = %p.request_id, action = %req.action, "hitl_approval_collected");
                 json_ok(&serde_json::json!({
                     "status": "approved",
@@ -1187,5 +1243,38 @@ impl ServerHandler for AegisServer {
                  Mitigations are temporary and may be simulated (dry-run). Never ask for or invent approval tokens: \
                  a human issues them with aegis-approve. Do not attempt to bypass a REFUSED result.",
             )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use core_guardrails::{Journal, ManualClock};
+
+    use super::*;
+
+    #[test]
+    fn open_approvals_survive_restart_but_not_closure_or_expiry() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let j = Journal::in_memory(clock.clone());
+        let a = inbox::new_request_id();
+        let b = inbox::new_request_id();
+        let c = inbox::new_request_id();
+        let mut past = vec![
+            j.append(APPROVAL_REQUESTED_KIND, serde_json::json!({"request_id": a, "action": "db_terminate_session", "target": "pid:1"})).unwrap(),
+            j.append(APPROVAL_REQUESTED_KIND, serde_json::json!({"request_id": b, "action": "container_quarantine_workload", "target": "docker:x"})).unwrap(),
+            j.append(APPROVAL_CLOSED_KIND, serde_json::json!({"request_id": b, "outcome": "collected"})).unwrap(),
+            // Human-only action and bad ids are never revived from disk.
+            j.append(APPROVAL_REQUESTED_KIND, serde_json::json!({"request_id": c, "action": "intel_record_false_positive", "target": "ip:1.2.3.4"})).unwrap(),
+            j.append(APPROVAL_REQUESTED_KIND, serde_json::json!({"request_id": "../x", "action": "db_terminate_session", "target": "pid:2"})).unwrap(),
+        ];
+        let open = replay_pending(&past, 1_100);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[&a].target, "pid:1");
+        clock.advance(APPROVAL_REQUEST_TTL_SECS);
+        past.push(j.append("noop", serde_json::json!({})).unwrap());
+        assert!(replay_pending(&past, 1_000 + APPROVAL_REQUEST_TTL_SECS).is_empty());
     }
 }

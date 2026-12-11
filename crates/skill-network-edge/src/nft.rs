@@ -5,6 +5,7 @@
 
 use std::net::IpAddr;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use core_guardrails::SkillError;
@@ -12,6 +13,7 @@ use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 
 use crate::EdgeExecutor;
 
@@ -133,6 +135,8 @@ pub fn parse_set_listing(doc: &Value) -> Vec<String> {
 pub struct NftExecutor {
     binary: String,
     timeout: Duration,
+    /// Set once the table is known to exist (checked or created).
+    ready: Arc<OnceCell<()>>,
 }
 
 impl Default for NftExecutor {
@@ -140,6 +144,7 @@ impl Default for NftExecutor {
         Self {
             binary: "nft".into(),
             timeout: Duration::from_secs(10),
+            ready: Arc::default(),
         }
     }
 }
@@ -154,11 +159,25 @@ impl NftExecutor {
         }
     }
 
-    /// Create the table, sets and chain. Needs CAP_NET_ADMIN.
+    /// Make sure the table, sets and drop rules exist. Creates them only
+    /// when the table is missing, so restarts never duplicate the drop rules
+    /// and existing blocks are kept. Runs once per executor. Needs CAP_NET_ADMIN.
     pub async fn bootstrap(&self) -> Result<(), SkillError> {
-        self.run(&["-j", "-f", "-"], Some(&bootstrap_json().to_string()))
+        self.ready
+            .get_or_try_init(|| async {
+                if self
+                    .run(&["-j", "list", "table", "inet", TABLE], None)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                self.run(&["-j", "-f", "-"], Some(&bootstrap_json().to_string()))
+                    .await
+                    .map(|_| ())
+            })
             .await
-            .map(|_| ())
+            .copied()
     }
 
     async fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String, SkillError> {
@@ -195,11 +214,13 @@ impl NftExecutor {
 
 impl EdgeExecutor for NftExecutor {
     async fn block(&self, net: IpNet, ttl_secs: u64, comment: &str) -> Result<(), SkillError> {
+        self.bootstrap().await?;
         let doc = add_element_json(net, ttl_secs, comment).to_string();
         self.run(&["-j", "-f", "-"], Some(&doc)).await.map(|_| ())
     }
 
     async fn list(&self) -> Result<Vec<String>, SkillError> {
+        self.bootstrap().await?;
         let mut all = Vec::new();
         for set in [SET_V4, SET_V6] {
             let raw = self
